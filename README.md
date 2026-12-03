@@ -1,0 +1,109 @@
+# Garnet UI Timeline
+
+`garnet-ui-timeline` provides the timeline, dopesheet and curve-editor
+widgets that editor modes share (Animation, Cinematics, Music, Sound Lab,
+VFX, Controls & Feel), on top of `garnet-ui`, with a headless model you can
+drive and test without any widgets. Curve math comes from
+`garnet-animation` (`Animation::Curve`).
+
+```crystal
+require "garnet-ui-timeline"
+
+alias TL = Garnet::UI::Timeline
+
+doc = TL::Document.new(TL::Ruler.new(frame_rate: 30.0, tempo: 120.0), [
+  TL::Track.new("hero", "Hero", group: true),
+  TL::Track.new("x", "Position X", parent: "hero", curve: true),
+  TL::Track.new("clips", "Clips", parent: "hero"),
+], [
+  TL::Item.new("k1", :key, "x", 0.0, value: 0.0),
+  TL::Item.new("k2", :key, "x", 1.0, value: 4.0, tangent_mode: :flat),
+  TL::Item.new("walk", :clip, "clips", 0.0, 2.0, source_length: 1.0, loop: true, label: "walk"),
+])
+
+timeline = TL::TimelineView.new(doc, font)
+curves = TL::CurveEditor.new(doc, font, selection: timeline.selection, playhead: timeline.playhead)
+panel << timeline.entity
+
+# Each frame:
+timeline.sync
+sample = doc.curve("x").sample(timeline.playhead.time)
+```
+
+## The model
+
+- **`Ruler`:** frame rate, tempo and meter, the time display (seconds,
+  frames, or bars and beats), the duration, frame and beat snapping, labels
+  and zoom-dependent `ticks`.
+- **`Track`:** an id, name and host-defined `kind`, an optional `parent`
+  group (`group: true` tracks can collapse), `muted`, `solo` and `locked`
+  flags, a `color` and free `data`. On a `curve: true` track the keys form
+  one curve.
+- **`Item`:** a `Key` (value, interpolation, tangent mode, weighted
+  slopes), a `Clip` (start, length, source `offset` as the trim in,
+  `source_length` for the trim out, `loop`), a `Marker` or a `Region`.
+  Markers and regions with no track sit on the ruler.
+- **`Document`:** tracks and items, with `#apply` / `#apply_json` taking a
+  batch of `Operation`s atomically (validated, rolled back on error,
+  guarded by an optional expected revision), returning the inverse batch,
+  and recording undo and redo. `#revision` advances on every change, so
+  widgets and hosts poll it instead of subscribing. `#rows` (visible rows,
+  honoring collapsed groups), `#curve(track)` (cached per revision),
+  `#active?` (mute and solo), `#locked?` and `#tree` / `.from_json` round
+  out the read side. The method names match `SceneData::AssetDocument`, so
+  an editor document kind can wrap a `Document` directly.
+- **`Operation`:** `set_ruler`, `add_track`, `remove_track`, `set_track`,
+  `move_track`, `add_item`, `remove_item` and `set_item` (partial field
+  changes). `Operation.schema` is their JSON Schema. Errors are
+  `Timeline::Error` with a stable `code` and a `path`.
+- **`Edits`:** builds batches for common edits: `move` (with row changes
+  and ripple), `trim_start` and `trim_end` (respecting the source and
+  loops), `duplicate`, `remove` (with ripple), `key`, `interpolation`,
+  `tangent_mode` (baking slopes when switching to aligned or free),
+  `tangent` (from a handle drag) and `remove_track` (a whole group).
+  Locked tracks are skipped.
+- **`Selection`, `Playhead`, `TimeAxis`, `ValueAxis`:** view state with
+  their own revisions. The host reads `Playhead#time` each frame;
+  `#scrubbing?` is true during a scrub.
+- **`SnapSettings`:** item edges, markers and the playhead attract within
+  a pixel threshold; otherwise times quantize to frames or beats. A
+  `value_step` snaps curve values.
+
+`require "garnet-ui-timeline/model"` loads only the model.
+
+## The widgets
+
+`TimelineView` has a toolbar (snap, ripple, zoom, fit), track headers with
+collapse, mute, solo and lock buttons, a ruler that scrubs the playhead and
+drags ruler markers, and lanes where you click, box select, drag (between
+rows too), trim clip and region edges, and duplicate. `CurveEditor` plots
+the curve tracks with tangent handles, drags keys in time and value, drags
+handles, box selects, frames everything or the selection, and sets
+interpolation (constant, linear, Bezier) and tangent modes (auto, flat,
+linear, aligned, free). Pass the same `Selection` and `Playhead` to both to
+switch between them.
+
+Each drag previews without touching the document and commits one undoable
+`apply` on release. Pointer events carry no modifiers, so the host mirrors
+its key state into `extend_selection?`, `duplicate_modifier?` and
+`zoom_modifier?`. Both widgets take keyboard input through
+`UI::TextInputHandler` when focused (arrows nudge, Tab steps through items,
+Delete, Select All, Duplicate, Undo, Redo, Escape); their docs list the
+keys.
+
+Nodes carry semantic test ids (`timeline-lanes`, `timeline-ruler`,
+`timeline-track-<id>-mute`, `curve-editor-plot`,
+`curve-editor-tangent-flat`, …) for `UI::TestDriver` and the editor's
+accessibility tree. `TimelineView#item_bounds` and
+`CurveEditor#key_position` / `#handle_position` give the drawn positions
+of painted items.
+
+## Development
+
+```sh
+shards install
+crystal spec
+```
+
+The specs cover the operations and their inverses, edits, snapping and
+ruler ticks, and drive both widgets with `UI::TestDriver`.

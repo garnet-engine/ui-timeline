@@ -1,0 +1,154 @@
+require "./spec_helper"
+
+private def curve_document : TL::Document
+  TL::Document.new(TL::Ruler.new(frame_rate: 10.0), [
+    TL::Track.new("size", "Size", curve: true),
+    TL::Track.new("alpha", "Alpha", curve: true, color: "#ff8800"),
+    TL::Track.new("clips", "Clips"),
+  ], [
+    TL::Item.new("a", :key, "size", 0.0, value: 0.0),
+    TL::Item.new("b", :key, "size", 1.0, value: 1.0),
+    TL::Item.new("c", :key, "size", 2.0, value: 0.0),
+    TL::Item.new("d", :key, "alpha", 0.5, value: 0.5, interpolation: :linear),
+    TL::Item.new("e", :key, "clips", 0.0),
+  ])
+end
+
+private class CurveHarness
+  getter editor : TL::CurveEditor
+  getter driver : Garnet::UI::TestDriver
+
+  def initialize
+    @editor = TL::CurveEditor.new(curve_document, timeline_font)
+    @driver = Garnet::UI::TestDriver.new(@editor.entity, 900_f32, 400_f32)
+    @driver.refresh
+    @editor.frame_all
+    @driver.refresh
+  end
+
+  def document : TL::Document
+    editor.document
+  end
+
+  def at(x : Number, y : Number) : Tuple(Float32, Float32)
+    node = driver.frame.accessibility.find { |entry| entry.test_id == "curve-editor-plot" } || raise "No plot"
+    {node.bounds.x + x.to_f32, node.bounds.y + y.to_f32}
+  end
+
+  def key(id : String) : Tuple(Float32, Float32)
+    x, y = editor.key_position(id) || raise "#{id} is not shown"
+    at(x, y)
+  end
+
+  def drag(from : Tuple(Float32, Float32), to : Tuple(Float32, Float32)) : Nil
+    driver.router.move(*from)
+    driver.router.down
+    driver.router.move((from[0] + to[0]) / 2, (from[1] + to[1]) / 2)
+    driver.router.move(*to)
+    driver.router.up
+    driver.refresh
+  end
+
+  def command(command : Garnet::UI::TextCommand, wide = false) : Nil
+    driver.router.text_command(command, wide).should be_true
+    driver.refresh
+  end
+
+  def close : Nil
+    driver.close
+  end
+end
+
+describe TL::CurveEditor do
+  it "shows only curve tracks and frames all keys inside the plot" do
+    harness = CurveHarness.new
+    harness.editor.tracks.should eq(["size", "alpha"])
+    harness.editor.key_position("e").should be_nil
+    {"a", "b", "c", "d"}.each do |id|
+      x, y = harness.editor.key_position(id) || fail("#{id} hidden")
+      x.should be >= 0
+      y.should be >= 0
+      x.should be <= 900
+      y.should be <= 374
+    end
+    harness.editor.tracks = ["alpha"]
+    harness.editor.key_position("a").should be_nil
+  ensure
+    harness.try &.close
+  end
+
+  it "drags keys in time and value with frame and value snapping as one undo step" do
+    harness = CurveHarness.new
+    harness.editor.snap.value_step = 0.25
+    axis = harness.editor.value_axis
+    from = harness.key("b")
+    to = {from[0] + (0.42 * harness.editor.time_axis.pixels_per_second).to_f32, from[1] - (0.3 * axis.pixels_per_unit).to_f32}
+    harness.drag(from, to)
+    key = harness.document.item("b")
+    key.time.should be_close(1.4, 1e-9)
+    key.value.should be_close(1.25, 1e-9)
+    harness.document.undo
+    harness.document.item("b").value.should eq(1.0)
+  ensure
+    harness.try &.close
+  end
+
+  it "sets interpolation and tangent modes on the selection from the toolbar" do
+    harness = CurveHarness.new
+    harness.driver.pointer_click(*harness.key("b"))
+    harness.editor.selection.ids.should eq(["b"])
+    harness.driver.click(test_id: "curve-editor-tangent-flat")
+    harness.document.item("b").tangent_mode.flat?.should be_true
+    harness.driver.click(test_id: "curve-editor-interpolation-constant")
+    harness.document.item("b").interpolation.constant?.should be_true
+    harness.document.curve("size").sample(1.5).should eq(1.0)
+  ensure
+    harness.try &.close
+  end
+
+  it "drags a tangent handle into an aligned, weighted tangent" do
+    harness = CurveHarness.new
+    harness.driver.pointer_click(*harness.key("a"))
+    hx, hy = harness.editor.handle_position("a", :out) || fail("no handle")
+    target_time = 0.5
+    target_value = 1.0
+    to = harness.at(harness.editor.time_axis.x(target_time), harness.editor.value_axis.y(target_value))
+    harness.drag(harness.at(hx, hy), to)
+    key = harness.document.item("a")
+    key.tangent_mode.aligned?.should be_true
+    key.out_weight.should be_close(0.5, 0.02)
+    key.out_slope.should be_close(2.0, 0.1)
+  ensure
+    harness.try &.close
+  end
+
+  it "box selects, nudges from the keyboard, deletes and frames the selection" do
+    harness = CurveHarness.new
+    harness.editor.tracks = ["size"]
+    harness.editor.frame_all
+    harness.driver.refresh
+    a = harness.key("a")
+    b = harness.key("b")
+    harness.drag({a[0] - 10, b[1] - 10}, {b[0] + 10, a[1] + 10})
+    harness.editor.selection.ids.should eq(["a", "b"])
+    harness.command(:up)
+    harness.document.item("a").value.should be > 0.0
+    harness.command(:right)
+    harness.document.item("b").time.should be_close(1.1, 1e-9)
+    harness.command(:end)
+    xb, _ = harness.editor.key_position("b") || fail("b hidden")
+    xb.should be_close(876.0, 1.0)
+    harness.command(:delete)
+    harness.document.item?("a").should be_nil
+    harness.command(:undo)
+    harness.document.item?("a").should_not be_nil
+    harness.driver.key(:tab)
+    harness.editor.selection.ids.should eq(["c"])
+    harness.editor.playhead.time.should eq(2.0)
+    harness.editor.value_text.should eq("1 keys selected")
+    harness.driver.escape.should be_true
+    harness.editor.selection.empty?.should be_true
+  ensure
+    harness.try &.close
+  end
+end

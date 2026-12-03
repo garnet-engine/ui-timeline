@@ -1,0 +1,21 @@
+name: garnet-ui-timeline
+version: 0.1.0
+crystal: ">= 1.19.1"
+license: MIT
+description: Timeline, dopesheet and curve-editor widgets on Garnet UI, with a headless, invertible document model
+
+dependencies:
+  garnet-ui:
+    github: garnet-engine/ui
+    branch: main
+  garnet-animation:
+    github: garnet-engine/animation
+    branch: main
+
+development_dependencies:
+  garnet-text-harfbuzz:
+    github: garnet-engine/text-harfbuzz
+    branch: main
+  harfbuzz:
+    github: garnet-engine/harfbuzz.cr
+    branch: main

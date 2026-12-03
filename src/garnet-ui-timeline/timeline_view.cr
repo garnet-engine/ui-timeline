@@ -1,0 +1,613 @@
+module Garnet::UI::Timeline
+  # A timeline and dopesheet widget over a `Document`: a toolbar, track
+  # headers (collapse, mute, solo, lock), a ruler you scrub, and lanes where
+  # keys, clips, markers and regions are selected, dragged, trimmed,
+  # duplicated (drag with `duplicate_modifier?`) and box selected.
+  #
+  # The widget is pull-based. It reads the document, `selection`,
+  # `playhead` and `axis` each frame and rebuilds its header rows in `#sync`
+  # only when their revisions change; the host reads `playhead.time` the
+  # same way. Each drag commits one undoable `Document#apply` on release.
+  #
+  # Keyboard (when the lanes have focus): ←/→ nudge the selection by a
+  # frame (shift: 10 frames) or step the playhead when nothing is selected;
+  # ↑/↓ change the active row; Tab/Shift-Tab select the next or previous
+  # item on it; Home/End jump to the start or end; Delete removes; Select
+  # All, Duplicate, Undo and Redo do what they say; Page Up/Down zoom;
+  # Escape clears the selection.
+  #
+  # Test ids: `timeline`, `timeline-ruler`, `timeline-lanes`,
+  # `timeline-snap`, `timeline-ripple`, `timeline-zoom-in`,
+  # `timeline-zoom-out`, `timeline-frame-all`, and per track
+  # `timeline-track-<id>` with `-collapse`, `-mute`, `-solo` and `-lock`.
+  class TimelineView
+    include TextInputHandler
+    alias L = Garnet::Layout
+
+    private enum DragKind
+      Move
+      TrimStart
+      TrimEnd
+      Box
+      Scrub
+      Marker
+    end
+
+    private class Drag
+      getter kind : DragKind
+      getter anchor : String?
+      getter origin : Tuple(Float64, Float64)
+      property current : Tuple(Float64, Float64)
+      property? moved = false
+      property ops = [] of Operation
+      property created = [] of String
+      property changed = {} of String => Item
+      property added = [] of Item
+
+      def initialize(@kind, @anchor, @origin)
+        @current = @origin
+      end
+    end
+
+    # Pixels the pointer must travel before a press becomes a drag.
+    DRAG_THRESHOLD = 3.0
+    # Half the width, in pixels, of the zone that grabs a key, marker or span edge.
+    GRAB = 5.0
+
+    getter entity : Entity
+    getter document : Document
+    getter selection : Selection
+    getter playhead : Playhead
+    getter axis : TimeAxis
+    getter snap : SnapSettings
+    getter palette : Palette
+    getter scroll_y : Float64 = 0.0
+    getter active_row : Int32 = 0
+    getter row_height : Float64
+    getter header_width : Float64
+    # Moving, trimming and removing push later items on the same track.
+    property? ripple : Bool = false
+    # Set by the host while Shift (or Cmd/Ctrl) is held: clicks toggle and
+    # box selections add. Pointer events carry no modifiers.
+    property? extend_selection : Bool = false
+    # Set by the host while Alt is held: dragging copies instead of moving.
+    property? duplicate_modifier : Bool = false
+    # Set by the host while Cmd/Ctrl is held: the wheel zooms time.
+    property? zoom_modifier : Bool = false
+
+    @lanes : Entity
+    @ruler : Entity
+    @rows_panel : Entity
+    @toolbar_buttons = {} of String => Entity
+    @drag : Drag? = nil
+    @lanes_width = 600.0
+    @lanes_height = 300.0
+    @pointer_x = 0.0
+    @synced : Tuple(UInt64, Float64, Int32, Int32, Bool, Bool)? = nil
+    @labels : Chrome::TextCache
+    @dim_labels : Chrome::TextCache
+    @ruler_height : Float64
+    @family : Text::FontFamily
+
+    def initialize(@document : Document, @family : Text::FontFamily, *,
+                   @selection : Selection = Selection.new, @playhead : Playhead = Playhead.new,
+                   @axis : TimeAxis = TimeAxis.new, @snap : SnapSettings = SnapSettings.new,
+                   @palette : Palette = Palette.dark, @row_height : Float64 = 24.0,
+                   @header_width : Float64 = 180.0, @ruler_height : Float64 = 24.0)
+      @labels = Chrome::TextCache.new(family, 11_f32, @palette.text)
+      @dim_labels = Chrome::TextCache.new(family, 10_f32, @palette.dim_text)
+      @entity = Widgets.panel(Style.new(layout: L::Style.new(direction: :column, grow: 1, min_width: 0, min_height: 0),
+        background: @palette.background, clip: true))
+      @entity << Semantics.new(:navigation, "Timeline", test_id: "timeline")
+
+      toolbar = Chrome.toolbar(@palette)
+      {
+        {"timeline-snap", "Snap", Role::Checkbox, -> { @snap.enabled = !@snap.enabled?; nil }},
+        {"timeline-ripple", "Ripple", Role::Checkbox, -> { @ripple = !@ripple; nil }},
+        {"timeline-zoom-out", "-", Role::Button, -> { @axis.zoom(0.5, @lanes_width / 2); nil }},
+        {"timeline-zoom-in", "+", Role::Button, -> { @axis.zoom(2.0, @lanes_width / 2); nil }},
+        {"timeline-frame-all", "Fit", Role::Button, -> { frame_all; nil }},
+      }.each do |(id, text, role, action)|
+        button = Chrome.button(text, family, @palette, id, role) do
+          action.call
+          sync
+        end
+        @toolbar_buttons[id] = button
+        toolbar << button
+      end
+      @entity << toolbar
+
+      body = Widgets.panel(Style.new(layout: L::Style.new(direction: :row, grow: 1, min_height: 0, basis: 0)))
+      headers = Widgets.panel(Style.new(layout: L::Style.new(direction: :column, width: L::Length.points(@header_width), shrink: 0),
+        background: @palette.row))
+      headers << Widgets.panel(Style.new(layout: L::Style.new(height: L::Length.points(@ruler_height), shrink: 0)))
+      @rows_panel = Widgets.panel(Style.new(layout: L::Style.new(grow: 1, min_height: 0, basis: 0), clip: true))
+      headers << @rows_panel
+      body << headers
+
+      column = Widgets.panel(Style.new(layout: L::Style.new(direction: :column, grow: 1, min_width: 0, basis: 0)))
+      @ruler = Widgets.panel(Style.new(layout: L::Style.new(height: L::Length.points(@ruler_height), shrink: 0), clip: true))
+      @ruler << Interactive.new
+      @ruler << CursorHint.new(:resize_horizontal)
+      @ruler << Semantics.new(:slider, "Playhead", test_id: "timeline-ruler")
+      @ruler << ContentPaint.new { |canvas, width, height| paint_ruler(canvas, width, height) }
+      column << @ruler
+      @lanes = Widgets.panel(Style.new(layout: L::Style.new(grow: 1, min_height: 0, basis: 0), clip: true))
+      @lanes << Interactive.new
+      @lanes << TextInputHost.new(self)
+      @lanes << Semantics.new(:table, "Timeline lanes", test_id: "timeline-lanes")
+      @lanes << WheelHandler.new { |_x, _y, delta_x, delta_y| wheel(delta_x, delta_y) }
+      @lanes << ContentPaint.new { |canvas, width, height| paint_lanes(canvas, width, height) }
+      column << @lanes
+      body << column
+      @entity << body
+
+      wire_ruler
+      wire_lanes
+      sync
+    end
+
+    # Rebuilds the track headers and toolbar state if the document, scroll,
+    # active row or toggles changed since the last call. Call it once a
+    # frame (the widget also calls it after its own input). Returns whether
+    # anything was rebuilt.
+    def sync : Bool
+      key = {document.revision, scroll_y, @lanes_height.round.to_i, active_row, snap.enabled?, ripple?}
+      return false if key == @synced
+      selection.prune(document) if @synced.try(&.[0]) != document.revision
+      @active_row = active_row.clamp(0, {document.rows.size - 1, 0}.max)
+      Chrome.toggle(@toolbar_buttons["timeline-snap"], snap.enabled?, palette)
+      Chrome.toggle(@toolbar_buttons["timeline-ripple"], ripple?, palette)
+      rebuild_headers
+      @synced = {document.revision, scroll_y, @lanes_height.round.to_i, active_row, snap.enabled?, ripple?}
+      true
+    end
+
+    # Fits the whole document (its duration or last item) into view.
+    def frame_all : Nil
+      axis.fit(0.0, {document.ruler.duration, document.end_time}.max, @lanes_width)
+    end
+
+    # The lanes-local rectangle `{x, y, width, height}` where *id* is drawn,
+    # or `nil` when its row isn't shown. Keys and markers are a small square
+    # around their time.
+    def item_bounds(id : String) : Tuple(Float64, Float64, Float64, Float64)?
+      item = display(document.item?(id) || return)
+      row = document.rows.index { |entry| entry.track.id == item.track } || return
+      y = row * row_height - scroll_y
+      if item.kind.span?
+        {axis.x(item.time), y, item.length * axis.pixels_per_second, row_height}
+      else
+        {axis.x(item.time) - GRAB, y, GRAB * 2, row_height}
+      end
+    end
+
+    # Selects the items whose drawn rectangles meet the lanes-local box.
+    def select_box(x0 : Float64, y0 : Float64, x1 : Float64, y1 : Float64, *, add : Bool = false) : Nil
+      left, right = {x0, x1}.minmax
+      top, bottom = {y0, y1}.minmax
+      found = document.items.select do |item|
+        next false if document.locked?(item.track)
+        bounds = item_bounds(item.id) || next false
+        x, y, w, h = bounds
+        x <= right && x + w >= left && y <= bottom && y + h >= top
+      end.map(&.id)
+      add ? selection.add(found) : selection.set(found)
+    end
+
+    def insert_text(value : String) : Bool
+      false
+    end
+
+    def copy_selection(&_write : String ->) : Bool
+      false
+    end
+
+    def cut_selection(&_write : String ->) : Bool
+      false
+    end
+
+    def value_text : String?
+      "#{selection.size} selected at #{document.ruler.label(playhead.time)}"
+    end
+
+    def handle_escape : Bool
+      return false if selection.empty?
+      selection.clear
+      true
+    end
+
+    def handle_tab(reverse : Bool) : Bool
+      track = document.rows[active_row]?.try(&.track) || return false
+      items = document.items_on(track.id)
+      return false if items.empty?
+      current = selection.ids.compact_map { |id| items.index { |item| item.id == id } }
+      index = if current.empty?
+                reverse ? items.size - 1 : 0
+              else
+                (reverse ? current.min - 1 : current.max + 1) % items.size
+              end
+      selection.set([items[index].id])
+      playhead.time = items[index].time
+      true
+    end
+
+    def handle_command(command : TextCommand, extend_selection : Bool) : Bool
+      frames = extend_selection ? 10 : 1
+      step = document.ruler.frame_length * frames
+      case command
+      when .left?, .right?
+        delta = command.left? ? -step : step
+        if selection.empty?
+          playhead.time = document.ruler.snap_frame(playhead.time + delta)
+        else
+          commit(Edits.move(document, selection.ids, delta, ripple: ripple?))
+        end
+      when .up?, .down?
+        @active_row = (active_row + (command.up? ? -1 : 1)).clamp(0, {document.rows.size - 1, 0}.max)
+      when .home?, .document_start? then playhead.time = 0.0
+      when .end?, .document_end?    then playhead.time = {document.end_time, document.ruler.duration}.max
+      when .backspace?, .delete?
+        commit(Edits.remove(document, selection.ids, ripple: ripple?))
+      when .select_all?
+        selection.set(document.items.reject { |item| document.locked?(item.track) }.map(&.id))
+      when .duplicate_line?
+        ops, created = Edits.duplicate(document, selection.ids)
+        selection.set(created) if commit(ops)
+      when .tab?, .backtab? then return handle_tab(command.backtab?)
+      when .undo?           then document.undo
+      when .redo?           then document.redo
+      when .page_up?        then axis.zoom(2.0, @pointer_x)
+      when .page_down?      then axis.zoom(0.5, @pointer_x)
+      when .escape?         then return handle_escape
+      else                       return false
+      end
+      sync
+      true
+    end
+
+    private def commit(ops : Array(Operation)) : Bool
+      return false if ops.empty?
+      document.apply(ops)
+      true
+    rescue Error
+      false
+    end
+
+    private def display(item : Item) : Item
+      @drag.try(&.changed[item.id]?) || item
+    end
+
+    private def visible_rows : Range(Int32, Int32)
+      first = (scroll_y / row_height).floor.to_i.clamp(0, document.rows.size)
+      last = ((scroll_y + @lanes_height) / row_height).ceil.to_i.clamp(0, document.rows.size)
+      first...last
+    end
+
+    private def rebuild_headers : Nil
+      @rows_panel.children.to_a.each do |child|
+        child.kill!
+        @rows_panel.delete(child)
+      end
+      rows = document.rows
+      visible_rows.each do |index|
+        row = rows[index]
+        track = row.track
+        background = index == active_row ? palette.active_row : (track.group ? palette.group_row : palette.row)
+        node = Widgets.button(nil, Style.new(layout: L::Style.new(absolute: true, x: 0, y: index * row_height - scroll_y,
+          width: L::Length.points(@header_width), height: L::Length.points(row_height), direction: :row,
+          align: :center, gap: 2, padding: 2), background: background, clip: true))
+        node << Semantics.new(:row, track.name, test_id: "timeline-track-#{track.id}")
+        node[Interactive].state.on(:click) { |event| event.defer { @active_row = index; sync; nil } }
+        node << Widgets.panel(Style.new(layout: L::Style.new(width: L::Length.points(row.depth * 12 + 2), shrink: 0)))
+        if track.group
+          node << toggle_button(track, track.collapsed ? "+" : "-", "collapse", track.collapsed, "collapsed")
+        end
+        name = Widgets.label(Label.new(track.name, @family, 11, palette.text),
+          Style.new(layout: L::Style.new(grow: 1, min_width: 0), clip: true))
+        node << name
+        node << toggle_button(track, "M", "mute", track.muted, "muted")
+        node << toggle_button(track, "S", "solo", track.solo, "solo")
+        node << toggle_button(track, "L", "lock", track.locked, "locked")
+        @rows_panel << node
+      end
+    end
+
+    private def toggle_button(track : Track, text : String, suffix : String, on : Bool, field : String) : Entity
+      button = Chrome.button(text, @family, palette, "timeline-track-#{track.id}-#{suffix}", Role::Checkbox, 20) do
+        commit([Operation::SetTrack.new(track.id, {field => JSON::Any.new(!on)})] of Operation)
+        sync
+      end
+      Chrome.toggle(button, on, palette)
+      button
+    end
+
+    private def wheel(dx : Float32, dy : Float32) : Tuple(Float32, Float32)
+      if zoom_modifier?
+        axis.zoom(::Math.exp(-dy * 0.01), @pointer_x)
+        return {dx, dy}
+      end
+      axis.scroll(dx.to_f64)
+      limit = {document.rows.size * row_height - @lanes_height, 0.0}.max
+      before = scroll_y
+      @scroll_y = (scroll_y + dy).clamp(0.0, limit)
+      sync
+      {dx, (scroll_y - before).to_f32}
+    end
+
+    private def wire_ruler : Nil
+      state = @ruler[Interactive].state
+      state.on(:pointer_down) do |event|
+        point = event.local_position || next
+        x = point[0].to_f64
+        marker = document.items_on(nil).reverse.find { |item| (axis.x(item.time) - x).abs <= GRAB && !document.locked?(item.track) }
+        if marker
+          selection.set([marker.id]) unless selection.includes?(marker.id)
+          @drag = Drag.new(DragKind::Marker, marker.id, {x, point[1].to_f64})
+        else
+          @drag = Drag.new(DragKind::Scrub, nil, {x, point[1].to_f64})
+          playhead.scrubbing = true
+          scrub(x)
+        end
+      end
+      state.on(:pointer_move) do |event|
+        drag = @drag || next
+        point = event.local_position || next
+        x = point[0].to_f64
+        drag.current = {x, point[1].to_f64}
+        if drag.kind.scrub?
+          scrub(x)
+        elsif drag.kind.marker?
+          drag.moved = true if (x - drag.origin[0]).abs >= DRAG_THRESHOLD
+          update_move(drag) if drag.moved?
+        end
+      end
+      state.on(:pointer_up) { |event| event.defer { finish_drag; nil } }
+      state.on(:pointer_cancel) { |_event| cancel_drag }
+    end
+
+    private def scrub(x : Float64) : Nil
+      time = {axis.time(x), 0.0}.max
+      time = document.ruler.snap_frame(time) if snap.enabled? && snap.frames?
+      playhead.time = time
+    end
+
+    private def wire_lanes : Nil
+      state = @lanes[Interactive].state
+      state.on(:pointer_down) do |event|
+        point = event.local_position || next
+        x, y = point[0].to_f64, point[1].to_f64
+        @pointer_x = x
+        kind, item = hit(x, y)
+        if item
+          @active_row = document.rows.index { |row| row.track.id == item.track } || active_row
+          if extend_selection?
+            selection.toggle(item.id)
+          elsif !selection.includes?(item.id)
+            selection.set([item.id])
+          end
+          @drag = Drag.new(kind, item.id, {x, y}) if selection.includes?(item.id)
+        else
+          @active_row = ((y + scroll_y) / row_height).floor.to_i.clamp(0, {document.rows.size - 1, 0}.max)
+          @drag = Drag.new(DragKind::Box, nil, {x, y})
+        end
+      end
+      state.on(:pointer_move) do |event|
+        point = event.local_position || next
+        x, y = point[0].to_f64, point[1].to_f64
+        @pointer_x = x
+        drag = @drag || next
+        drag.current = {x, y}
+        drag.moved = true if (x - drag.origin[0]).abs >= DRAG_THRESHOLD || (y - drag.origin[1]).abs >= DRAG_THRESHOLD
+        next unless drag.moved?
+        case drag.kind
+        when .move?       then update_move(drag)
+        when .trim_start? then drag.anchor.try { |id| preview(drag, Edits.trim_start(document, id, snapped(drag, axis.time(x)))) }
+        when .trim_end?
+          drag.anchor.try { |id| preview(drag, Edits.trim_end(document, id, snapped(drag, axis.time(x)), ripple: ripple?)) }
+        end
+      end
+      state.on(:pointer_up) { |event| event.defer { finish_drag; nil } }
+      state.on(:pointer_cancel) { |_event| cancel_drag }
+      state.on(:blur) { |_event| cancel_drag }
+    end
+
+    # The item and grab under a lanes-local point, topmost first.
+    private def hit(x : Float64, y : Float64) : Tuple(DragKind, Item?)
+      row = document.rows[((y + scroll_y) / row_height).floor.to_i]? if y + scroll_y >= 0
+      return {DragKind::Box, nil} if row.nil? || document.locked?(row.track.id)
+      document.items_on(row.track.id).reverse_each do |item|
+        left = axis.x(item.time)
+        if item.kind.span?
+          right = axis.x(item.end_time)
+          next unless left - GRAB <= x <= right + GRAB
+          return {DragKind::TrimStart, item} if (x - left).abs <= GRAB && right - left > GRAB * 3
+          return {DragKind::TrimEnd, item} if (x - right).abs <= GRAB
+          return {DragKind::Move, item} if left <= x <= right
+        elsif (x - left).abs <= GRAB
+          return {DragKind::Move, item}
+        end
+      end
+      {DragKind::Box, nil}
+    end
+
+    private def snapped(drag : Drag, time : Float64) : Float64
+      snap.snap(time, document, axis.pixels_per_second, playhead: playhead.time, exclude: [drag.anchor || ""]).time
+    end
+
+    private def update_move(drag : Drag) : Nil
+      anchor = drag.anchor.try { |id| document.item?(id) } || return
+      raw = (drag.current[0] - drag.origin[0]) / axis.pixels_per_second
+      moving = selection.ids
+      start = snap.snap(anchor.time + raw, document, axis.pixels_per_second, playhead: playhead.time, exclude: moving)
+      delta = start.time - anchor.time
+      if anchor.length > 0
+        finish = snap.snap(anchor.end_time + raw, document, axis.pixels_per_second, playhead: playhead.time, exclude: moving)
+        grid = {SnapTarget::None, SnapTarget::Frame, SnapTarget::Beat}
+        if !grid.includes?(finish.target) && (grid.includes?(start.target) || (finish.time - anchor.end_time - raw).abs < (start.time - anchor.time - raw).abs)
+          delta = finish.time - anchor.end_time
+        end
+      end
+      rows = drag.kind.marker? ? 0 : ((drag.current[1] - drag.origin[1]) / row_height).round.to_i
+      if duplicate_modifier?
+        ops, created = Edits.duplicate(document, moving, delta)
+        drag.created = created
+        preview(drag, ops)
+      else
+        preview(drag, Edits.move(document, moving, delta, row_offset: rows, ripple: ripple?))
+      end
+    end
+
+    private def preview(drag : Drag, ops : Array(Operation)) : Nil
+      drag.ops = ops
+      drag.changed, drag.added = Chrome.preview(document, ops)
+    end
+
+    private def finish_drag : Nil
+      drag = @drag || return
+      @drag = nil
+      playhead.scrubbing = false
+      case drag.kind
+      when .box?
+        if drag.moved?
+          select_box(drag.origin[0], drag.origin[1], drag.current[0], drag.current[1], add: extend_selection?)
+        elsif !extend_selection?
+          selection.clear
+        end
+      when .scrub?
+      else
+        if drag.moved?
+          selection.set(drag.created) if commit(drag.ops) && !drag.created.empty?
+        elsif (anchor = drag.anchor) && !extend_selection?
+          selection.set([anchor])
+        end
+      end
+      sync
+    end
+
+    private def cancel_drag : Nil
+      @drag = nil
+      playhead.scrubbing = false
+    end
+
+    private def paint_ruler(canvas : Graphics::Recorder, width : Float32, height : Float32) : Nil
+      @lanes_width = width.to_f64
+      canvas.fill(Chrome.rect(0, 0, width, height), palette.row)
+      from, to = axis.time(0.0), axis.time(width.to_f64)
+      document.items_on(nil).select(&.kind.region?).each do |region|
+        item = display(region)
+        canvas.fill(Chrome.rect(axis.x(item.time), 0, item.length * axis.pixels_per_second, height), palette.region)
+      end
+      document.ruler.ticks(from, to, axis.pixels_per_second).each do |tick|
+        x = axis.x(tick.time)
+        canvas.stroke(Chrome.line(x, tick.major ? 0 : height * 0.6, x, height), tick.major ? palette.grid_major : palette.dim_text,
+          Vector::Stroke.new(width: 1.0))
+        if label = tick.label
+          canvas.save do
+            canvas.translate(x.to_f32 + 3_f32, 2_f32)
+            canvas.draw(@dim_labels[label])
+          end
+        end
+      end
+      document.items_on(nil).each do |marker|
+        item = display(marker)
+        x = axis.x(item.time)
+        color = selection.includes?(item.id) ? palette.selected : palette.marker
+        canvas.fill(Chrome.diamond(x, height - 5, 5), color)
+        unless item.label.empty?
+          canvas.save do
+            canvas.translate(x.to_f32 + 6_f32, height - 14_f32)
+            canvas.draw(@labels[item.label])
+          end
+        end
+      end
+      x = axis.x(playhead.time)
+      canvas.fill(Chrome.rect(x - 4, 0, 8, height * 0.5), palette.playhead)
+      canvas.stroke(Chrome.line(x, 0, x, height), palette.playhead, Vector::Stroke.new(width: 1.5))
+    end
+
+    private def paint_lanes(canvas : Graphics::Recorder, width : Float32, height : Float32) : Nil
+      @lanes_width = width.to_f64
+      @lanes_height = height.to_f64
+      canvas.fill(Chrome.rect(0, 0, width, height), palette.background)
+      rows = document.rows
+      visible_rows.each do |index|
+        track = rows[index].track
+        y = index * row_height - scroll_y
+        color = if index == active_row
+                  palette.active_row
+                elsif track.group
+                  palette.group_row
+                else
+                  index.even? ? palette.row : palette.row_alternate
+                end
+        canvas.fill(Chrome.rect(0, y, width, row_height - 1), color)
+      end
+      from, to = axis.time(0.0), axis.time(width.to_f64)
+      document.ruler.ticks(from, to, axis.pixels_per_second).each do |tick|
+        x = axis.x(tick.time)
+        canvas.stroke(Chrome.line(x, 0, x, height), tick.major ? palette.grid_major : palette.grid_minor, Vector::Stroke.new(width: 1.0))
+      end
+      document.items_on(nil).each do |item|
+        item = display(item)
+        if item.kind.region?
+          canvas.fill(Chrome.rect(axis.x(item.time), 0, item.length * axis.pixels_per_second, height), Chrome.dim(palette.region, 0.5_f32))
+        else
+          canvas.stroke(Chrome.line(axis.x(item.time), 0, axis.x(item.time), height), Chrome.dim(palette.marker), Vector::Stroke.new(width: 1.0))
+        end
+      end
+      row_index = rows.each_with_index.to_h { |row, index| {row.track.id, index} }
+      items = document.items.compact_map { |item| item.track ? display(item) : nil }
+      @drag.try { |drag| items.concat(drag.added) }
+      items.each do |item|
+        track = item.track || next
+        index = row_index[track]? || next
+        next unless visible_rows.includes?(index)
+        paint_item(canvas, item, index * row_height - scroll_y, document.active?(track))
+      end
+      if (drag = @drag) && drag.kind.box? && drag.moved?
+        x0, y0 = drag.origin
+        x1, y1 = drag.current
+        canvas.fill(Chrome.rect({x0, x1}.min, {y0, y1}.min, (x1 - x0).abs, (y1 - y0).abs), palette.box)
+      end
+      x = axis.x(playhead.time)
+      canvas.stroke(Chrome.line(x, 0, x, height), palette.playhead, Vector::Stroke.new(width: 1.5))
+    end
+
+    private def paint_item(canvas : Graphics::Recorder, item : Item, y : Float64, active : Bool) : Nil
+      selected = selection.includes?(item.id)
+      alpha = active ? 1_f32 : 0.45_f32
+      x = axis.x(item.time)
+      middle = y + row_height / 2
+      case item.kind
+      in .key?
+        canvas.fill(Chrome.diamond(x, middle, 5), Chrome.dim(selected ? palette.selected : palette.item, alpha))
+      in .marker?
+        canvas.stroke(Chrome.line(x, y + 2, x, y + row_height - 2), Chrome.dim(selected ? palette.selected : palette.marker, alpha),
+          Vector::Stroke.new(width: 2.0))
+      in .clip?, .region?
+        w = item.length * axis.pixels_per_second
+        fill = item.kind.clip? ? palette.clip : palette.region
+        canvas.fill(Chrome.rect(x, y + 3, w, row_height - 7), Chrome.dim(fill, alpha))
+        if item.kind.clip? && item.loop && item.source_length > 0
+          boundary = item.time - item.offset + item.source_length
+          while boundary < item.end_time
+            bx = axis.x(boundary)
+            canvas.stroke(Chrome.line(bx, y + 5, bx, y + row_height - 6), Chrome.dim(palette.text, 0.5_f32), Vector::Stroke.new(width: 1.0))
+            boundary += item.source_length
+          end
+        end
+        if selected
+          canvas.stroke(Vector::Path.build { |path| path.rect(x.to_f32, (y + 3).to_f32, w.to_f32, (row_height - 7).to_f32) },
+            palette.selected, Vector::Stroke.new(width: 1.5))
+        end
+        if !item.label.empty? && w > 24
+          canvas.save do
+            canvas.translate(x.to_f32 + 4_f32, y.to_f32 + 5_f32)
+            canvas.draw(@labels[item.label])
+          end
+        end
+      end
+    end
+  end
+end

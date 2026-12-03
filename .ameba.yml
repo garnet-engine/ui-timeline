@@ -1,0 +1,13 @@
+Globs:
+  - "src/**/*.cr"
+  - "spec/**/*.cr"
+
+Excluded:
+  - lib/**
+
+Version: "1.7.0"
+
+# The widgets dispatch input and keyboard commands, and operations dispatch
+# by type, in single `case` expressions.
+Metrics/CyclomaticComplexity:
+  MaxComplexity: 20
