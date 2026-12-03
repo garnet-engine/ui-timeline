@@ -8,18 +8,22 @@ module Garnet::UI::Timeline
   # `SnapSettings#value_step`), drag the handles of selected Bezier keys to
   # set tangents, and drag empty space to box select. Toolbar buttons set
   # interpolation and tangent modes on the selection and frame the view.
+  # Shift- or ⌘/Ctrl-click toggles a key and adds a box selection;
+  # ⌘/Ctrl-wheel zooms both axes. Modifiers come with the pointer events.
   #
-  # Keyboard (when the plot has focus): ←/→ nudge keys by a frame (shift:
-  # 10), ↑/↓ nudge values by `value_step` (or 8 pixels' worth); Tab selects
-  # the next key; Home frames everything and End the selection; Delete,
-  # Select All, Undo, Redo and Escape as usual.
+  # Keyboard (when the plot has focus, as a `UI::KeyInputHandler`; other keys
+  # reach the application): ←/→ nudge keys by a frame (Shift: 10), ↑/↓ nudge
+  # values by `value_step` (or 8 pixels' worth); Tab selects the next key;
+  # Home frames everything and End the selection; Delete and Backspace
+  # remove; ⌘/Ctrl-A selects all, -Z undoes and -Shift-Z or -Y redoes;
+  # Escape clears the selection.
   #
   # Test ids: `curve-editor`, `curve-editor-plot`, `curve-editor-frame-all`,
   # `curve-editor-frame-selection`, `curve-editor-interpolation-<mode>`
   # (constant, linear, bezier) and `curve-editor-tangent-<mode>` (auto,
   # flat, linear, aligned, free).
   class CurveEditor
-    include TextInputHandler
+    include KeyInputHandler
     alias L = Garnet::Layout
 
     private enum DragKind
@@ -54,17 +58,14 @@ module Garnet::UI::Timeline
     getter value_axis : ValueAxis
     getter snap : SnapSettings
     getter palette : Palette
-    # Set by the host while Shift (or Cmd/Ctrl) is held: clicks toggle and
-    # box selections add.
-    property? extend_selection : Bool = false
-    # Set by the host while Cmd/Ctrl is held: the wheel zooms both axes.
-    property? zoom_modifier : Bool = false
 
     @plot : Entity
     @drag : Drag? = nil
     @width = 600.0
     @height = 300.0
     @pointer = {0.0, 0.0}
+    # Modifiers of the latest plot pointer event.
+    @modifiers = Garnet::Input::Modifiers::None
     @tracks : Array(String)? = nil
     @labels : Chrome::TextCache
 
@@ -94,10 +95,10 @@ module Garnet::UI::Timeline
       @entity << toolbar
       @plot = Widgets.panel(Style.new(layout: L::Style.new(grow: 1, min_height: 0, basis: 0), clip: true))
       @plot << Interactive.new
-      @plot << TextInputHost.new(self)
+      @plot << KeyInputHost.new(self)
       @plot << CursorHint.new(:crosshair)
       @plot << Semantics.new(:image, "Curves", test_id: "curve-editor-plot")
-      @plot << WheelHandler.new { |_x, _y, delta_x, delta_y| wheel(delta_x, delta_y) }
+      @plot << WheelHandler.event { |wheel| wheel(wheel) }
       @plot << ContentPaint.new { |canvas, width, height| paint(canvas, width, height) }
       @entity << @plot
       wire
@@ -142,18 +143,6 @@ module Garnet::UI::Timeline
       point.try { |(time, value)| {time_axis.x(time), value_axis.y(value)} }
     end
 
-    def insert_text(value : String) : Bool
-      false
-    end
-
-    def copy_selection(&_write : String ->) : Bool
-      false
-    end
-
-    def cut_selection(&_write : String ->) : Bool
-      false
-    end
-
     def value_text : String?
       "#{shown_keys.count { |item| selection.includes?(item.id) }} keys selected"
     end
@@ -178,30 +167,45 @@ module Garnet::UI::Timeline
       true
     end
 
-    def handle_command(command : TextCommand, extend_selection : Bool) : Bool
-      ids = selected_keys.map(&.id)
-      case command
-      when .left?, .right?
-        step = document.ruler.frame_length * (extend_selection ? 10 : 1)
-        apply(Edits.move(document, ids, command.left? ? -step : step))
-      when .up?, .down?
-        step = snap.value_step > 0 ? snap.value_step : 8.0 / value_axis.pixels_per_unit
-        step *= 10 if extend_selection
-        apply(selected_keys.map do |item|
-          Operation::SetItem.new(item.id, {"value" => JSON::Any.new(item.value + (command.up? ? step : -step))}).as(Operation)
-        end)
-      when .home?, .document_start? then frame_all
-      when .end?, .document_end?    then frame_selection
-      when .backspace?, .delete?    then apply(Edits.remove(document, ids))
-      when .select_all?
-        selection.set(shown_keys.reject { |item| document.locked?(item.track) }.map(&.id))
-      when .tab?, .backtab? then return handle_tab(command.backtab?)
-      when .undo?           then document.undo
-      when .redo?           then document.redo
-      when .escape?         then return handle_escape
-      else                       return false
+    def handle_key(stroke : KeyStroke) : Bool
+      return false if stroke.release?
+      stroke.primary? ? command_key(stroke) : plain_key(stroke)
+    end
+
+    # ⌘/Ctrl shortcuts.
+    private def command_key(stroke : KeyStroke) : Bool
+      case stroke.key
+      when .a? then selection.set(shown_keys.reject { |item| document.locked?(item.track) }.map(&.id))
+      when .z? then stroke.shift? ? document.redo : document.undo
+      when .y? then document.redo
+      else          return false
       end
       true
+    end
+
+    private def plain_key(stroke : KeyStroke) : Bool
+      ids = selected_keys.map(&.id)
+      case stroke.key
+      when .left?, .right?
+        step = document.ruler.frame_length * (stroke.shift? ? 10 : 1)
+        apply(Edits.move(document, ids, stroke.key.left? ? -step : step))
+      when .up?, .down?          then nudge_values(stroke.key.up?, stroke.shift?)
+      when .home?                then frame_all
+      when .end?                 then frame_selection
+      when .backspace?, .delete? then apply(Edits.remove(document, ids))
+      when .tab?                 then return handle_tab(stroke.shift?)
+      when .escape?              then return handle_escape
+      else                            return false
+      end
+      true
+    end
+
+    private def nudge_values(up : Bool, large : Bool) : Nil
+      step = snap.value_step > 0 ? snap.value_step : 8.0 / value_axis.pixels_per_unit
+      step *= 10 if large
+      apply(selected_keys.map do |item|
+        Operation::SetItem.new(item.id, {"value" => JSON::Any.new(item.value + (up ? step : -step))}).as(Operation)
+      end)
     end
 
     private def apply(ops : Array(Operation)) : Bool
@@ -251,8 +255,9 @@ module Garnet::UI::Timeline
       value_axis.fit(low, high, @height, 24.0)
     end
 
-    private def wheel(dx : Float32, dy : Float32) : Tuple(Float32, Float32)
-      if zoom_modifier?
+    private def wheel(wheel : Wheel) : Tuple(Float32, Float32)
+      dx, dy = wheel.delta_x, wheel.delta_y
+      if wheel.primary?
         factor = ::Math.exp(-dy * 0.01)
         time_axis.zoom(factor, @pointer[0])
         value_axis.zoom(factor, @pointer[1])
@@ -266,6 +271,7 @@ module Garnet::UI::Timeline
     private def wire : Nil
       state = @plot[Interactive].state
       state.on(:pointer_down) do |event|
+        @modifiers = event.modifiers
         point = event.local_position || next
         x, y = point[0].to_f64, point[1].to_f64
         @pointer = {x, y}
@@ -284,6 +290,7 @@ module Garnet::UI::Timeline
         end
       end
       state.on(:pointer_move) do |event|
+        @modifiers = event.modifiers
         point = event.local_position || next
         x, y = point[0].to_f64, point[1].to_f64
         @pointer = {x, y}
@@ -296,7 +303,10 @@ module Garnet::UI::Timeline
         when .in_handle?, .out_handle? then update_handle(drag)
         end
       end
-      state.on(:pointer_up) { |event| event.defer { finish; nil } }
+      state.on(:pointer_up) do |event|
+        @modifiers = event.modifiers
+        event.defer { finish; nil }
+      end
       state.on(:pointer_cancel) { |_event| @drag = nil }
       state.on(:blur) { |_event| @drag = nil }
     end
@@ -376,6 +386,11 @@ module Garnet::UI::Timeline
           selection.set([anchor])
         end
       end
+    end
+
+    # Shift or the command modifier toggles keys and adds box selections.
+    private def extend_selection? : Bool
+      @modifiers.shift? || @modifiers.includes?(UI.primary_modifier)
     end
 
     private def select_box(from : Tuple(Float64, Float64), to : Tuple(Float64, Float64)) : Nil

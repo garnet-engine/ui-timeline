@@ -25,8 +25,7 @@ timeline = TL::TimelineView.new(doc, font)
 curves = TL::CurveEditor.new(doc, font, selection: timeline.selection, playhead: timeline.playhead)
 panel << timeline.entity
 
-# Each frame:
-timeline.sync
+# Each frame, read the playhead (the widgets update themselves before layout):
 sample = doc.curve("x").sample(timeline.playhead.time)
 ```
 
@@ -84,12 +83,14 @@ linear, aligned, free). Pass the same `Selection` and `Playhead` to both to
 switch between them.
 
 Each drag previews without touching the document and commits one undoable
-`apply` on release. Pointer events carry no modifiers, so the host mirrors
-its key state into `extend_selection?`, `duplicate_modifier?` and
-`zoom_modifier?`. Both widgets take keyboard input through
-`UI::TextInputHandler` when focused (arrows nudge, Tab steps through items,
-Delete, Select All, Duplicate, Undo, Redo, Escape); their docs list the
-keys.
+`apply` on release. Modifiers come with the UI pointer events: Shift or
+⌘/Ctrl toggles items and adds box selections, Alt-drag duplicates in the
+timeline, and ⌘/Ctrl-wheel zooms. Both widgets take keys as a
+`UI::KeyInputHandler` when focused (arrows nudge, Tab steps through items,
+Delete, ⌘/Ctrl-A, -D, -Z, -Shift-Z, Escape; their docs list the keys); keys
+they don't use reach the application's shortcuts. `TimelineView` rebuilds
+its header rows from a `UI::BeforeLayout` hook, so hosts don't call `sync`
+each frame (it stays public for an immediate rebuild).
 
 Nodes carry semantic test ids (`timeline-lanes`, `timeline-ruler`,
 `timeline-track-<id>-mute`, `curve-editor-plot`,

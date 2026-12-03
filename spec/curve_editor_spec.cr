@@ -40,7 +40,11 @@ private class CurveHarness
     at(x, y)
   end
 
+  # Modifiers held during the following pointer gestures.
+  property modifiers : Garnet::Input::Modifiers = Garnet::Input::Modifiers::None
+
   def drag(from : Tuple(Float32, Float32), to : Tuple(Float32, Float32)) : Nil
+    driver.router.modifiers = modifiers
     driver.router.move(*from)
     driver.router.down
     driver.router.move((from[0] + to[0]) / 2, (from[1] + to[1]) / 2)
@@ -49,9 +53,9 @@ private class CurveHarness
     driver.refresh
   end
 
-  def command(command : Garnet::UI::TextCommand, wide = false) : Nil
-    driver.router.text_command(command, wide).should be_true
-    driver.refresh
+  # Presses *key* with *modifiers* as a host routes it; the widget must claim it.
+  def press(key : Garnet::Input::Key, modifiers : Garnet::Input::Modifiers = Garnet::Input::Modifiers::None) : Nil
+    driver.press(key, modifiers).should be_true
   end
 
   def close : Nil
@@ -131,22 +135,22 @@ describe TL::CurveEditor do
     b = harness.key("b")
     harness.drag({a[0] - 10, b[1] - 10}, {b[0] + 10, a[1] + 10})
     harness.editor.selection.ids.should eq(["a", "b"])
-    harness.command(:up)
+    harness.press(:up)
     harness.document.item("a").value.should be > 0.0
-    harness.command(:right)
+    harness.press(:right)
     harness.document.item("b").time.should be_close(1.1, 1e-9)
-    harness.command(:end)
+    harness.press(:end)
     xb, _ = harness.editor.key_position("b") || fail("b hidden")
     xb.should be_close(876.0, 1.0)
-    harness.command(:delete)
+    harness.press(:delete)
     harness.document.item?("a").should be_nil
-    harness.command(:undo)
+    harness.press(:z, Garnet::UI.primary_modifier)
     harness.document.item?("a").should_not be_nil
-    harness.driver.key(:tab)
+    harness.press(:tab)
     harness.editor.selection.ids.should eq(["c"])
     harness.editor.playhead.time.should eq(2.0)
     harness.editor.value_text.should eq("1 keys selected")
-    harness.driver.escape.should be_true
+    harness.driver.press(:escape).should be_true
     harness.editor.selection.empty?.should be_true
   ensure
     harness.try &.close

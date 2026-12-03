@@ -24,7 +24,6 @@ private class Harness
     @view = TL::TimelineView.new(document, timeline_font, axis: TL::TimeAxis.new(100.0, 0.0))
     @driver = Garnet::UI::TestDriver.new(@view.entity, 900_f32, 300_f32)
     @driver.refresh # paint once so the view knows its size
-    @view.sync
     @driver.refresh
   end
 
@@ -44,7 +43,11 @@ private class Harness
     at("timeline-lanes", x + w / 2 + dx, y + h / 2)
   end
 
+  # Modifiers held during the following pointer gestures.
+  property modifiers : Garnet::Input::Modifiers = Garnet::Input::Modifiers::None
+
   def drag(from : Tuple(Float32, Float32), to : Tuple(Float32, Float32)) : Nil
+    driver.router.modifiers = modifiers
     driver.router.move(*from)
     driver.router.down
     driver.router.move((from[0] + to[0]) / 2, (from[1] + to[1]) / 2)
@@ -54,12 +57,13 @@ private class Harness
   end
 
   def click(point : Tuple(Float32, Float32)) : Nil
+    driver.router.modifiers = modifiers
     driver.pointer_click(*point)
   end
 
-  def command(command : Garnet::UI::TextCommand, wide = false) : Nil
-    driver.router.text_command(command, wide).should be_true
-    driver.refresh
+  # Presses *key* with *modifiers* as a host routes it; the widget must claim it.
+  def press(key : Garnet::Input::Key, modifiers : Garnet::Input::Modifiers = Garnet::Input::Modifiers::None) : Nil
+    driver.press(key, modifiers).should be_true
   end
 
   def close : Nil
@@ -82,7 +86,6 @@ describe TL::TimelineView do
     harness.driver.frame.find(test_id: "timeline-track-anim").should be_empty
     harness.view.item_bounds("c1").should be_nil
     harness.document.undo
-    harness.view.sync
     harness.driver.refresh
     harness.driver.frame.find(test_id: "timeline-track-anim").size.should eq(1)
   ensure
@@ -134,7 +137,7 @@ describe TL::TimelineView do
 
   it "duplicates while the duplicate modifier is held and selects the copies" do
     harness = Harness.new
-    harness.view.duplicate_modifier = true
+    harness.modifiers = Garnet::Input::Modifiers::Alt
     harness.drag(harness.item("c2"), harness.item("c2", 150))
     copies = harness.view.selection.ids
     copies.size.should eq(1)
@@ -149,10 +152,10 @@ describe TL::TimelineView do
     harness = Harness.new
     harness.drag(harness.at("timeline-lanes", 40, 26), harness.at("timeline-lanes", 160, 30))
     harness.view.selection.ids.should eq(["k1", "k2"])
-    harness.view.extend_selection = true
+    harness.modifiers = Garnet::Input::Modifiers::Shift
     harness.click(harness.item("c2"))
     harness.view.selection.ids.should eq(["c2", "k1", "k2"])
-    harness.view.extend_selection = false
+    harness.modifiers = Garnet::Input::Modifiers::None
     harness.click(harness.at("timeline-lanes", 700, 90))
     harness.view.selection.empty?.should be_true
   ensure
@@ -170,31 +173,35 @@ describe TL::TimelineView do
   it "navigates and edits from the keyboard" do
     harness = Harness.new
     harness.click(harness.item("k1"))
-    harness.command(:right)
+    harness.press(:right)
     harness.document.item("k1").time.should be_close(0.6, 1e-9)
-    harness.command(:right, wide: true)
+    harness.press(:right, Garnet::Input::Modifiers::Shift)
     harness.document.item("k1").time.should be_close(1.6, 1e-9)
-    harness.command(:undo)
-    harness.command(:tab)
+    harness.press(:z, Garnet::UI.primary_modifier)
+    harness.press(:tab)
     harness.view.selection.ids.should eq(["k2"])
     harness.view.playhead.time.should eq(1.5)
-    harness.driver.escape.should be_true
+    harness.driver.press(:escape).should be_true
     harness.view.selection.empty?.should be_true
-    harness.command(:right)
+    harness.press(:right)
     harness.view.playhead.time.should be_close(1.6, 1e-9)
-    harness.command(:down)
+    harness.press(:down)
     harness.view.active_row.should eq(2)
-    harness.command(:tab)
+    harness.press(:tab)
     harness.view.selection.ids.should eq(["c1"])
-    harness.command(:duplicate_line)
+    harness.press(:d, Garnet::UI.primary_modifier)
     harness.view.selection.ids.first.should_not eq("c1")
-    harness.command(:delete)
+    harness.press(:delete)
     harness.document.items.size.should eq(5)
-    harness.command(:select_all)
+    harness.press(:a, Garnet::UI.primary_modifier)
     harness.view.selection.size.should eq(5)
-    harness.command(:end)
+    harness.press(:end)
     harness.view.playhead.time.should eq(6.0)
     harness.view.value_text.should eq("5 selected at 6.0s")
+    # Keys the timeline doesn't use are left to the application.
+    harness.driver.press(:s, Garnet::UI.primary_modifier).should be_false
+    harness.driver.press(:q).should be_false
+    harness.driver.router.editing_text?.should be_false
   ensure
     harness.try &.close
   end
@@ -207,7 +214,7 @@ describe TL::TimelineView do
     harness.driver.click(test_id: "timeline-ripple")
     harness.view.ripple?.should be_true
     harness.click(harness.item("c1"))
-    harness.command(:delete)
+    harness.press(:delete)
     harness.document.item("c2").time.should eq(0.0)
   ensure
     harness.try &.close
@@ -230,7 +237,7 @@ describe TL::TimelineView do
     scrolled.view.scroll_y.should eq(48.0)
     scrolled.driver.frame.find(test_id: "timeline-track-t1").should be_empty
     scrolled.driver.frame.find(test_id: "timeline-track-t3").size.should eq(1)
-    scrolled.view.zoom_modifier = true
+    scrolled.driver.router.modifiers = Garnet::UI.primary_modifier
     scrolled.driver.router.move(*point)
     scrolled.driver.router.wheel(point[0], point[1], -100_f32)
     scrolled.view.axis.pixels_per_second.should be > 100.0

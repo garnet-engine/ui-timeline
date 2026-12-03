@@ -2,26 +2,30 @@ module Garnet::UI::Timeline
   # A timeline and dopesheet widget over a `Document`: a toolbar, track
   # headers (collapse, mute, solo, lock), a ruler you scrub, and lanes where
   # keys, clips, markers and regions are selected, dragged, trimmed,
-  # duplicated (drag with `duplicate_modifier?`) and box selected.
+  # duplicated (Alt-drag) and box selected. Shift- or ⌘/Ctrl-click toggles
+  # an item and adds a box selection; ⌘/Ctrl-wheel zooms time. Modifiers
+  # come with the pointer events.
   #
   # The widget is pull-based. It reads the document, `selection`,
   # `playhead` and `axis` each frame and rebuilds its header rows in `#sync`
-  # only when their revisions change; the host reads `playhead.time` the
+  # only when their revisions change; a `UI::BeforeLayout` hook calls it
+  # before each layout, so hosts don't. The host reads `playhead.time` the
   # same way. Each drag commits one undoable `Document#apply` on release.
   #
-  # Keyboard (when the lanes have focus): ←/→ nudge the selection by a
-  # frame (shift: 10 frames) or step the playhead when nothing is selected;
-  # ↑/↓ change the active row; Tab/Shift-Tab select the next or previous
-  # item on it; Home/End jump to the start or end; Delete removes; Select
-  # All, Duplicate, Undo and Redo do what they say; Page Up/Down zoom;
-  # Escape clears the selection.
+  # Keyboard (when the lanes have focus, as a `UI::KeyInputHandler`; other
+  # keys reach the application): ←/→ nudge the selection by a frame (Shift:
+  # 10 frames) or step the playhead when nothing is selected; ↑/↓ change the
+  # active row; Tab/Shift-Tab select the next or previous item on it;
+  # Home/End jump to the start or end; Delete and Backspace remove;
+  # ⌘/Ctrl-A selects all, -D duplicates, -Z undoes and -Shift-Z or -Y
+  # redoes on the document; Page Up/Down zoom; Escape clears the selection.
   #
   # Test ids: `timeline`, `timeline-ruler`, `timeline-lanes`,
   # `timeline-snap`, `timeline-ripple`, `timeline-zoom-in`,
   # `timeline-zoom-out`, `timeline-frame-all`, and per track
   # `timeline-track-<id>` with `-collapse`, `-mute`, `-solo` and `-lock`.
   class TimelineView
-    include TextInputHandler
+    include KeyInputHandler
     alias L = Garnet::Layout
 
     private enum DragKind
@@ -67,13 +71,6 @@ module Garnet::UI::Timeline
     getter header_width : Float64
     # Moving, trimming and removing push later items on the same track.
     property? ripple : Bool = false
-    # Set by the host while Shift (or Cmd/Ctrl) is held: clicks toggle and
-    # box selections add. Pointer events carry no modifiers.
-    property? extend_selection : Bool = false
-    # Set by the host while Alt is held: dragging copies instead of moving.
-    property? duplicate_modifier : Bool = false
-    # Set by the host while Cmd/Ctrl is held: the wheel zooms time.
-    property? zoom_modifier : Bool = false
 
     @lanes : Entity
     @ruler : Entity
@@ -83,6 +80,8 @@ module Garnet::UI::Timeline
     @lanes_width = 600.0
     @lanes_height = 300.0
     @pointer_x = 0.0
+    # Modifiers of the latest lanes pointer event.
+    @modifiers = Garnet::Input::Modifiers::None
     @synced : Tuple(UInt64, Float64, Int32, Int32, Bool, Bool)? = nil
     @labels : Chrome::TextCache
     @dim_labels : Chrome::TextCache
@@ -134,13 +133,14 @@ module Garnet::UI::Timeline
       column << @ruler
       @lanes = Widgets.panel(Style.new(layout: L::Style.new(grow: 1, min_height: 0, basis: 0), clip: true))
       @lanes << Interactive.new
-      @lanes << TextInputHost.new(self)
+      @lanes << KeyInputHost.new(self)
       @lanes << Semantics.new(:table, "Timeline lanes", test_id: "timeline-lanes")
-      @lanes << WheelHandler.new { |_x, _y, delta_x, delta_y| wheel(delta_x, delta_y) }
+      @lanes << WheelHandler.event { |wheel| wheel(wheel) }
       @lanes << ContentPaint.new { |canvas, width, height| paint_lanes(canvas, width, height) }
       column << @lanes
       body << column
       @entity << body
+      @entity << BeforeLayout.new { sync; nil }
 
       wire_ruler
       wire_lanes
@@ -148,9 +148,9 @@ module Garnet::UI::Timeline
     end
 
     # Rebuilds the track headers and toolbar state if the document, scroll,
-    # active row or toggles changed since the last call. Call it once a
-    # frame (the widget also calls it after its own input). Returns whether
-    # anything was rebuilt.
+    # active row or toggles changed since the last call. The widget calls it
+    # before each layout and after its own input. Returns whether anything
+    # was rebuilt.
     def sync : Bool
       key = {document.revision, scroll_y, @lanes_height.round.to_i, active_row, snap.enabled?, ripple?}
       return false if key == @synced
@@ -195,18 +195,6 @@ module Garnet::UI::Timeline
       add ? selection.add(found) : selection.set(found)
     end
 
-    def insert_text(value : String) : Bool
-      false
-    end
-
-    def copy_selection(&_write : String ->) : Bool
-      false
-    end
-
-    def cut_selection(&_write : String ->) : Bool
-      false
-    end
-
     def value_text : String?
       "#{selection.size} selected at #{document.ruler.label(playhead.time)}"
     end
@@ -232,38 +220,54 @@ module Garnet::UI::Timeline
       true
     end
 
-    def handle_command(command : TextCommand, extend_selection : Bool) : Bool
-      frames = extend_selection ? 10 : 1
-      step = document.ruler.frame_length * frames
-      case command
-      when .left?, .right?
-        delta = command.left? ? -step : step
-        if selection.empty?
-          playhead.time = document.ruler.snap_frame(playhead.time + delta)
-        else
-          commit(Edits.move(document, selection.ids, delta, ripple: ripple?))
-        end
-      when .up?, .down?
-        @active_row = (active_row + (command.up? ? -1 : 1)).clamp(0, {document.rows.size - 1, 0}.max)
-      when .home?, .document_start? then playhead.time = 0.0
-      when .end?, .document_end?    then playhead.time = {document.end_time, document.ruler.duration}.max
-      when .backspace?, .delete?
-        commit(Edits.remove(document, selection.ids, ripple: ripple?))
-      when .select_all?
+    def handle_key(stroke : KeyStroke) : Bool
+      return false if stroke.release?
+      handled = stroke.primary? ? command_key(stroke) : plain_key(stroke)
+      sync if handled
+      handled
+    end
+
+    # ⌘/Ctrl shortcuts.
+    private def command_key(stroke : KeyStroke) : Bool
+      case stroke.key
+      when .a?
         selection.set(document.items.reject { |item| document.locked?(item.track) }.map(&.id))
-      when .duplicate_line?
+      when .d?
         ops, created = Edits.duplicate(document, selection.ids)
         selection.set(created) if commit(ops)
-      when .tab?, .backtab? then return handle_tab(command.backtab?)
-      when .undo?           then document.undo
-      when .redo?           then document.redo
-      when .page_up?        then axis.zoom(2.0, @pointer_x)
-      when .page_down?      then axis.zoom(0.5, @pointer_x)
-      when .escape?         then return handle_escape
-      else                       return false
+      when .z? then stroke.shift? ? document.redo : document.undo
+      when .y? then document.redo
+      else          return false
       end
-      sync
       true
+    end
+
+    private def plain_key(stroke : KeyStroke) : Bool
+      case stroke.key
+      when .left?, .right? then step_key(stroke)
+      when .up?, .down?
+        @active_row = (active_row + (stroke.key.up? ? -1 : 1)).clamp(0, {document.rows.size - 1, 0}.max)
+      when .home?                then playhead.time = 0.0
+      when .end?                 then playhead.time = {document.end_time, document.ruler.duration}.max
+      when .backspace?, .delete? then commit(Edits.remove(document, selection.ids, ripple: ripple?))
+      when .tab?                 then return handle_tab(stroke.shift?)
+      when .page_up?             then axis.zoom(2.0, @pointer_x)
+      when .page_down?           then axis.zoom(0.5, @pointer_x)
+      when .escape?              then return handle_escape
+      else                            return false
+      end
+      true
+    end
+
+    # ←/→: nudge the selection, or step the playhead when nothing is selected.
+    private def step_key(stroke : KeyStroke) : Nil
+      step = document.ruler.frame_length * (stroke.shift? ? 10 : 1)
+      delta = stroke.key.left? ? -step : step
+      if selection.empty?
+        playhead.time = document.ruler.snap_frame(playhead.time + delta)
+      else
+        commit(Edits.move(document, selection.ids, delta, ripple: ripple?))
+      end
     end
 
     private def commit(ops : Array(Operation)) : Bool
@@ -322,8 +326,9 @@ module Garnet::UI::Timeline
       button
     end
 
-    private def wheel(dx : Float32, dy : Float32) : Tuple(Float32, Float32)
-      if zoom_modifier?
+    private def wheel(wheel : Wheel) : Tuple(Float32, Float32)
+      dx, dy = wheel.delta_x, wheel.delta_y
+      if wheel.primary?
         axis.zoom(::Math.exp(-dy * 0.01), @pointer_x)
         return {dx, dy}
       end
@@ -375,6 +380,7 @@ module Garnet::UI::Timeline
     private def wire_lanes : Nil
       state = @lanes[Interactive].state
       state.on(:pointer_down) do |event|
+        @modifiers = event.modifiers
         point = event.local_position || next
         x, y = point[0].to_f64, point[1].to_f64
         @pointer_x = x
@@ -393,6 +399,7 @@ module Garnet::UI::Timeline
         end
       end
       state.on(:pointer_move) do |event|
+        @modifiers = event.modifiers
         point = event.local_position || next
         x, y = point[0].to_f64, point[1].to_f64
         @pointer_x = x
@@ -407,7 +414,10 @@ module Garnet::UI::Timeline
           drag.anchor.try { |id| preview(drag, Edits.trim_end(document, id, snapped(drag, axis.time(x)), ripple: ripple?)) }
         end
       end
-      state.on(:pointer_up) { |event| event.defer { finish_drag; nil } }
+      state.on(:pointer_up) do |event|
+        @modifiers = event.modifiers
+        event.defer { finish_drag; nil }
+      end
       state.on(:pointer_cancel) { |_event| cancel_drag }
       state.on(:blur) { |_event| cancel_drag }
     end
@@ -449,7 +459,7 @@ module Garnet::UI::Timeline
         end
       end
       rows = drag.kind.marker? ? 0 : ((drag.current[1] - drag.origin[1]) / row_height).round.to_i
-      if duplicate_modifier?
+      if @modifiers.alt?
         ops, created = Edits.duplicate(document, moving, delta)
         drag.created = created
         preview(drag, ops)
@@ -483,6 +493,11 @@ module Garnet::UI::Timeline
         end
       end
       sync
+    end
+
+    # Shift or the command modifier toggles items and adds box selections.
+    private def extend_selection? : Bool
+      @modifiers.shift? || @modifiers.includes?(UI.primary_modifier)
     end
 
     private def cancel_drag : Nil
