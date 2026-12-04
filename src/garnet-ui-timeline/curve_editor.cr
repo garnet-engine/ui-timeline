@@ -24,6 +24,7 @@ module Garnet::UI::Timeline
   # flat, linear, aligned, free).
   class CurveEditor
     include KeyInputHandler
+    include HostEdits
     alias L = Garnet::Layout
 
     private enum DragKind
@@ -176,8 +177,8 @@ module Garnet::UI::Timeline
     private def command_key(stroke : KeyStroke) : Bool
       case stroke.key
       when .a? then selection.set(shown_keys.reject { |item| document.locked?(item.track) }.map(&.id))
-      when .z? then stroke.shift? ? document.redo : document.undo
-      when .y? then document.redo
+      when .z? then stroke.shift? ? send_redo : send_undo
+      when .y? then send_redo
       else          return false
       end
       true
@@ -209,11 +210,7 @@ module Garnet::UI::Timeline
     end
 
     private def apply(ops : Array(Operation)) : Bool
-      return false if ops.empty?
-      document.apply(ops)
-      true
-    rescue Error
-      false
+      send_edit(ops)
     end
 
     private def shown_keys : Array(Item)

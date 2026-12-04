@@ -26,6 +26,7 @@ module Garnet::UI::Timeline
   # `timeline-track-<id>` with `-collapse`, `-mute`, `-solo` and `-lock`.
   class TimelineView
     include KeyInputHandler
+    include HostEdits
     alias L = Garnet::Layout
 
     private enum DragKind
@@ -235,8 +236,8 @@ module Garnet::UI::Timeline
       when .d?
         ops, created = Edits.duplicate(document, selection.ids)
         selection.set(created) if commit(ops)
-      when .z? then stroke.shift? ? document.redo : document.undo
-      when .y? then document.redo
+      when .z? then stroke.shift? ? send_redo : send_undo
+      when .y? then send_redo
       else          return false
       end
       true
@@ -271,11 +272,7 @@ module Garnet::UI::Timeline
     end
 
     private def commit(ops : Array(Operation)) : Bool
-      return false if ops.empty?
-      document.apply(ops)
-      true
-    rescue Error
-      false
+      send_edit(ops)
     end
 
     private def display(item : Item) : Item

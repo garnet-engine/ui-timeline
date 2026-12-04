@@ -106,6 +106,44 @@ module Garnet::UI::Timeline
       {ops, created}
     end
 
+    # The items *ids* name (skipping locked tracks) as clipboard text: their
+    # JSON with times relative to the earliest, or nil when none is left.
+    def self.copy(document : Document, ids : Enumerable(String)) : String?
+      items = editable(document, ids)
+      return if items.empty?
+      start = items.min_of(&.time)
+      JSON::Any.new({"garnet_timeline_items" => JSON::Any.new(items.map do |item|
+        item.copy_with(time: item.time - start).to_json_any(full: true)
+      end)}).to_json
+    end
+
+    # Adds the items in clipboard *text* from `.copy` with the earliest at
+    # *time*, on their own tracks, with fresh ids. Items whose track is
+    # gone or locked are skipped; a pasted key replaces a key at the same
+    # time on a curve track. Returns the operations and the new ids.
+    # Raises `JSON::ParseException` for text that isn't JSON and `Error`
+    # for JSON that isn't timeline items.
+    def self.paste(document : Document, text : String, time : Float64) : Tuple(Array(Operation), Array(String))
+      raw = JSON.parse(text)["garnet_timeline_items"]?.try(&.as_a?) ||
+            raise Error.new("invalid_value", "Clipboard text holds no timeline items")
+      ops = [] of Operation
+      created = [] of String
+      raw.each do |node|
+        item = Item.from_json_any(node)
+        track = item.track
+        next if track && (!document.track?(track) || document.locked?(track))
+        copy = item.copy_with(id: document.next_id(prefix(item.kind)), time: {time + item.time, 0.0}.max)
+        if copy.kind.key? && track && document.track(track).curve
+          document.items_on(track).each do |other|
+            ops << Operation::RemoveItem.new(other.id) if other.kind.key? && (other.time - copy.time).abs < 1e-9
+          end
+        end
+        ops << Operation::AddItem.new(copy)
+        created << copy.id
+      end
+      {ops, created}
+    end
+
     # Removes items. With *ripple*, later items on each track close the gaps
     # left by removed clips and regions.
     def self.remove(document : Document, ids : Enumerable(String), *, ripple : Bool = false) : Array(Operation)
