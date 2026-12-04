@@ -99,6 +99,36 @@ accessibility tree. `TimelineView#item_bounds` and
 `CurveEditor#key_position` / `#handle_position` give the drawn positions
 of painted items.
 
+## Hosts that keep the data elsewhere
+
+By default each widget applies its gestures to its `Document` and undoes
+there. An editor mode whose real data lives in an asset document sets
+`on_edit` (each gesture's batch of operations), `on_undo` and `on_redo`
+(⌘/Ctrl-Z, -Shift-Z) on `TimelineView` and `CurveEditor`, writes the edit
+to its own document, and refreshes the mirrored timeline `Document` with
+`Document#replace`, which swaps the contents as one revision without
+recording undo. Both widgets copy, cut and paste their selection
+(`Edits.copy` / `Edits.paste`, clipboard JSON with relative times, pasted
+at the playhead with fresh ids).
+
+### Property clips
+
+`ClipProjection` (in `garnet-ui-timeline/property_clip`) shows an
+`Animation::PropertyClip` (`.anim.json`) as a document and reads it back:
+
+- a curve track per clip track, or a group with an `x`/`y`/`z`/`w` curve
+  track per value component;
+- a key per keyframe and component (`key:<path>/<n>@<time>`) with its value,
+  interpolation and tangent (named eases show as the matching Bezier);
+- events and named markers as ruler markers.
+
+`ClipProjection.clip(document, base)` keeps keyframes whole: moving or
+removing one component's key moves or removes the keyframe, a key added on
+one component samples the others, and keys left untouched keep their
+easing. `ClipProjection.load` refreshes a mirror after the clip changes,
+`follow` carries a selection across that reload, and `key_ref` names the
+keyframe a key shows.
+
 ## Development
 
 ```sh

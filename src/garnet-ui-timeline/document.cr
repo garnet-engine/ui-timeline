@@ -203,6 +203,27 @@ module Garnet::UI::Timeline
       true
     end
 
+    # Replaces the whole document with *ruler*, *tracks* and *items* as one
+    # change that isn't undoable here: for a document that mirrors data
+    # kept elsewhere (an editor asset document), whose own history does the
+    # undoing. Clears this document's undo and redo and advances
+    # `#revision`. Raises `Error`, changing nothing, if the result is invalid.
+    def replace(ruler : Ruler, tracks : Enumerable(Track), items : Enumerable(Item)) : Nil
+      saved = {@ruler, @tracks, @items}
+      @ruler, @tracks, @items = ruler, tracks.to_a, items.to_a
+      begin
+        canonicalize
+        validate
+      rescue error
+        @ruler, @tracks, @items = saved
+        @index = nil
+        raise error
+      end
+      @undo.clear
+      @redo.clear
+      @revision += 1
+    end
+
     # Raises `Error` unless the tracks and items are consistent.
     def validate : Nil
       ids = Set(String).new
