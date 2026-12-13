@@ -93,29 +93,32 @@ module Garnet::UI::Timeline
                    @selection : Selection = Selection.new, @playhead : Playhead = Playhead.new,
                    @axis : TimeAxis = TimeAxis.new, @snap : SnapSettings = SnapSettings.new,
                    @palette : Palette = Palette.dark, @row_height : Float64 = 24.0,
-                   @header_width : Float64 = 180.0, @ruler_height : Float64 = 24.0)
+                   @header_width : Float64 = 180.0, @ruler_height : Float64 = 24.0,
+                   show_toolbar : Bool = true)
       @labels = Chrome::TextCache.new(family, 11_f32, @palette.text)
       @dim_labels = Chrome::TextCache.new(family, 10_f32, @palette.dim_text)
       @entity = Widgets.panel(Style.new(layout: L::Style.new(direction: :column, grow: 1, min_width: 0, min_height: 0),
         background: @palette.background, clip: true))
       @entity << Semantics.new(:navigation, "Timeline", test_id: "timeline")
 
-      toolbar = Chrome.toolbar(@palette)
-      {
-        {"timeline-snap", "Snap", Role::Checkbox, -> { @snap.enabled = !@snap.enabled?; nil }},
-        {"timeline-ripple", "Ripple", Role::Checkbox, -> { @ripple = !@ripple; nil }},
-        {"timeline-zoom-out", "-", Role::Button, -> { @axis.zoom(0.5, @lanes_width / 2); nil }},
-        {"timeline-zoom-in", "+", Role::Button, -> { @axis.zoom(2.0, @lanes_width / 2); nil }},
-        {"timeline-frame-all", "Fit", Role::Button, -> { frame_all; nil }},
-      }.each do |(id, text, role, action)|
-        button = Chrome.button(text, family, @palette, id, role) do
-          action.call
-          sync
+      if show_toolbar
+        toolbar = Chrome.toolbar(@palette)
+        {
+          {"timeline-snap", "Snap", Role::Checkbox, -> { @snap.enabled = !@snap.enabled?; nil }},
+          {"timeline-ripple", "Ripple", Role::Checkbox, -> { @ripple = !@ripple; nil }},
+          {"timeline-zoom-out", "-", Role::Button, -> { @axis.zoom(0.5, @lanes_width / 2); nil }},
+          {"timeline-zoom-in", "+", Role::Button, -> { @axis.zoom(2.0, @lanes_width / 2); nil }},
+          {"timeline-frame-all", "Fit", Role::Button, -> { frame_all; nil }},
+        }.each do |(id, text, role, action)|
+          button = Chrome.button(text, family, @palette, id, role) do
+            action.call
+            sync
+          end
+          @toolbar_buttons[id] = button
+          toolbar << button
         end
-        @toolbar_buttons[id] = button
-        toolbar << button
+        @entity << toolbar
       end
-      @entity << toolbar
 
       body = Widgets.panel(Style.new(layout: L::Style.new(direction: :row, grow: 1, min_height: 0, basis: 0)))
       headers = Widgets.panel(Style.new(layout: L::Style.new(direction: :column, width: L::Length.points(@header_width), shrink: 0),
@@ -157,8 +160,8 @@ module Garnet::UI::Timeline
       return false if key == @synced
       selection.prune(document) if @synced.try(&.[0]) != document.revision
       @active_row = active_row.clamp(0, {document.rows.size - 1, 0}.max)
-      Chrome.toggle(@toolbar_buttons["timeline-snap"], snap.enabled?, palette)
-      Chrome.toggle(@toolbar_buttons["timeline-ripple"], ripple?, palette)
+      @toolbar_buttons["timeline-snap"]?.try { |btn| Chrome.toggle(btn, snap.enabled?, palette) }
+      @toolbar_buttons["timeline-ripple"]?.try { |btn| Chrome.toggle(btn, ripple?, palette) }
       rebuild_headers
       @synced = {document.revision, scroll_y, @lanes_height.round.to_i, active_row, snap.enabled?, ripple?}
       true
@@ -504,21 +507,31 @@ module Garnet::UI::Timeline
 
     private def paint_ruler(canvas : Graphics::Recorder, width : Float32, height : Float32) : Nil
       @lanes_width = width.to_f64
-      canvas.fill(Chrome.rect(0, 0, width, height), palette.row)
+      Chrome.fill_rect(canvas, 0, 0, width, height, palette.row)
       from, to = axis.time(0.0), axis.time(width.to_f64)
       document.items_on(nil).select(&.kind.region?).each do |region|
         item = display(region)
-        canvas.fill(Chrome.rect(axis.x(item.time), 0, item.length * axis.pixels_per_second, height), palette.region)
+        Chrome.fill_rect(canvas, axis.x(item.time), 0, item.length * axis.pixels_per_second, height, palette.region)
       end
+      major_ticks = [] of Tuple(Float32, Float32, Float32, Float32)
+      minor_ticks = [] of Tuple(Float32, Float32, Float32, Float32)
+      tick_labels = [] of Tuple(String, Float32)
       document.ruler.ticks(from, to, axis.pixels_per_second).each do |tick|
-        x = axis.x(tick.time)
-        canvas.stroke(Chrome.line(x, tick.major ? 0 : height * 0.6, x, height), tick.major ? palette.grid_major : palette.dim_text,
-          Vector::Stroke.new(width: 1.0))
-        if label = tick.label
-          canvas.save do
-            canvas.translate(x.to_f32 + 3_f32, 2_f32)
-            canvas.draw(@dim_labels[label])
-          end
+        x = axis.x(tick.time).to_f32
+        if tick.major
+          major_ticks << {x - 0.5_f32, 0_f32, 1_f32, height}
+        else
+          y0 = (height * 0.6_f32)
+          minor_ticks << {x - 0.5_f32, y0, 1_f32, height - y0}
+        end
+        tick.label.try { |label| tick_labels << {label, x + 3_f32} }
+      end
+      Chrome.draw_quads(canvas, minor_ticks, palette.dim_text)
+      Chrome.draw_quads(canvas, major_ticks, palette.grid_major)
+      tick_labels.each do |(label, lx)|
+        canvas.save do
+          canvas.translate(lx, 2_f32)
+          canvas.draw(@dim_labels[label])
         end
       end
       document.items_on(nil).each do |marker|
@@ -534,14 +547,14 @@ module Garnet::UI::Timeline
         end
       end
       x = axis.x(playhead.time)
-      canvas.fill(Chrome.rect(x - 4, 0, 8, height * 0.5), palette.playhead)
-      canvas.stroke(Chrome.line(x, 0, x, height), palette.playhead, Vector::Stroke.new(width: 1.5))
+      Chrome.fill_rect(canvas, x - 4, 0, 8, height * 0.5, palette.playhead)
+      Chrome.fill_rect(canvas, x - 0.75, 0, 1.5, height, palette.playhead)
     end
 
     private def paint_lanes(canvas : Graphics::Recorder, width : Float32, height : Float32) : Nil
       @lanes_width = width.to_f64
       @lanes_height = height.to_f64
-      canvas.fill(Chrome.rect(0, 0, width, height), palette.background)
+      Chrome.fill_rect(canvas, 0, 0, width, height, palette.background)
       rows = document.rows
       visible_rows.each do |index|
         track = rows[index].track
@@ -553,21 +566,27 @@ module Garnet::UI::Timeline
                 else
                   index.even? ? palette.row : palette.row_alternate
                 end
-        canvas.fill(Chrome.rect(0, y, width, row_height - 1), color)
+        Chrome.fill_rect(canvas, 0, y, width, row_height - 1, color)
       end
       from, to = axis.time(0.0), axis.time(width.to_f64)
+      major_lines = [] of Tuple(Float32, Float32, Float32, Float32)
+      minor_lines = [] of Tuple(Float32, Float32, Float32, Float32)
       document.ruler.ticks(from, to, axis.pixels_per_second).each do |tick|
-        x = axis.x(tick.time)
-        canvas.stroke(Chrome.line(x, 0, x, height), tick.major ? palette.grid_major : palette.grid_minor, Vector::Stroke.new(width: 1.0))
+        x = axis.x(tick.time).to_f32
+        (tick.major ? major_lines : minor_lines) << {x - 0.5_f32, 0_f32, 1_f32, height}
       end
+      Chrome.draw_quads(canvas, minor_lines, palette.grid_minor)
+      Chrome.draw_quads(canvas, major_lines, palette.grid_major)
+      marker_lines = [] of Tuple(Float32, Float32, Float32, Float32)
       document.items_on(nil).each do |item|
         item = display(item)
         if item.kind.region?
-          canvas.fill(Chrome.rect(axis.x(item.time), 0, item.length * axis.pixels_per_second, height), Chrome.dim(palette.region, 0.5_f32))
+          Chrome.fill_rect(canvas, axis.x(item.time), 0, item.length * axis.pixels_per_second, height, Chrome.dim(palette.region, 0.5_f32))
         else
-          canvas.stroke(Chrome.line(axis.x(item.time), 0, axis.x(item.time), height), Chrome.dim(palette.marker), Vector::Stroke.new(width: 1.0))
+          marker_lines << {(axis.x(item.time) - 0.5).to_f32, 0_f32, 1_f32, height}
         end
       end
+      Chrome.draw_quads(canvas, marker_lines, Chrome.dim(palette.marker))
       row_index = rows.each_with_index.to_h { |row, index| {row.track.id, index} }
       items = document.items.compact_map { |item| item.track ? display(item) : nil }
       @drag.try { |drag| items.concat(drag.added) }
@@ -580,10 +599,10 @@ module Garnet::UI::Timeline
       if (drag = @drag) && drag.kind.box? && drag.moved?
         x0, y0 = drag.origin
         x1, y1 = drag.current
-        canvas.fill(Chrome.rect({x0, x1}.min, {y0, y1}.min, (x1 - x0).abs, (y1 - y0).abs), palette.box)
+        Chrome.fill_rect(canvas, {x0, x1}.min, {y0, y1}.min, (x1 - x0).abs, (y1 - y0).abs, palette.box)
       end
       x = axis.x(playhead.time)
-      canvas.stroke(Chrome.line(x, 0, x, height), palette.playhead, Vector::Stroke.new(width: 1.5))
+      Chrome.fill_rect(canvas, x - 0.75, 0, 1.5, height, palette.playhead)
     end
 
     private def paint_item(canvas : Graphics::Recorder, item : Item, y : Float64, active : Bool) : Nil
