@@ -122,6 +122,107 @@ module Garnet::UI::Timeline
       color.with_alpha(color.alpha * amount)
     end
 
+    # A solid-color material using the shared white texture (no path tessellation).
+    def self.solid_material(color : Garnet::Color) : Graphics::Material
+      Graphics::Material.new(Graphics::TextureRegion.new(Graphics::Drawing.white), tint: color)
+    end
+
+    # Draws a single axis-aligned filled rectangle directly as a two-triangle mesh.
+    def self.fill_rect(canvas : Graphics::Recorder, x : Number, y : Number, width : Number, height : Number,
+                       color : Garnet::Color) : Nil
+      w, h = width.to_f32, height.to_f32
+      return if w <= 0_f32 || h <= 0_f32
+      x0, y0 = x.to_f32, y.to_f32
+      x1, y1 = x0 + w, y0 + h
+      positions = [x0, y0, x1, y0, x1, y1, x0, y1]
+      uvs = [0_f32, 0_f32, 0_f32, 0_f32, 0_f32, 0_f32, 0_f32, 0_f32]
+      indices = [0_u32, 1_u32, 2_u32, 0_u32, 2_u32, 3_u32]
+      mesh = Graphics::Mesh.new(
+        Graphics::Stream(Float32).new(positions),
+        Graphics::Stream(Float32).new(uvs),
+        Graphics::Stream(UInt32).new(indices),
+      )
+      canvas.draw_mesh(mesh, solid_material(color))
+    end
+
+    # Batches many axis-aligned `{x, y, width, height}` rectangles of one color into a single mesh draw call.
+    def self.draw_quads(canvas : Graphics::Recorder, quads : Array(Tuple(Float32, Float32, Float32, Float32)),
+                        color : Garnet::Color) : Nil
+      return if quads.empty?
+      positions = Array(Float32).new(quads.size * 8)
+      indices = Array(UInt32).new(quads.size * 6)
+      base = 0_u32
+      quads.each do |(x, y, w, h)|
+        next if w <= 0_f32 || h <= 0_f32
+        x1, y1 = x + w, y + h
+        positions.push(x, y, x1, y, x1, y1, x, y1)
+        indices.push(base, base + 1, base + 2, base, base + 2, base + 3)
+        base += 4
+      end
+      return if indices.empty?
+      uvs = Array(Float32).new(positions.size, 0_f32)
+      mesh = Graphics::Mesh.new(
+        Graphics::Stream(Float32).new(positions),
+        Graphics::Stream(Float32).new(uvs),
+        Graphics::Stream(UInt32).new(indices),
+      )
+      canvas.draw_mesh(mesh, solid_material(color))
+    end
+
+    # Draws a polyline of `(x, y)` points as a single direct triangle mesh in O(n) time,
+    # avoiding O(n^2) scanbeam stroke triangulation for dense animation curves.
+    def self.draw_polyline(canvas : Graphics::Recorder, points : Array(Tuple(Float32, Float32)),
+                           thickness : Float32, color : Garnet::Color) : Nil
+      return if points.size < 2 || thickness <= 0_f32
+      half = thickness * 0.5_f32
+      seg_count = points.size - 1
+      positions = Array(Float32).new(seg_count * 8)
+      indices = Array(UInt32).new(seg_count * 6)
+      base = 0_u32
+      prev_x1 = prev_y1 = prev_x2 = prev_y2 = 0_f32
+      has_prev = false
+
+      seg_count.times do |i|
+        ax, ay = points[i]
+        bx, by = points[i + 1]
+        dx = bx - ax
+        dy = by - ay
+        len_sq = dx * dx + dy * dy
+        next if len_sq < 1e-8_f32
+        inv = half / ::Math.sqrt(len_sq).to_f32
+        nx = -dy * inv
+        ny = dx * inv
+
+        lx0, ly0 = ax + nx, ay + ny
+        rx0, ry0 = ax - nx, ay - ny
+        lx1, ly1 = bx + nx, by + ny
+        rx1, ry1 = bx - nx, by - ny
+
+        if has_prev
+          # Fill tiny bevel wedge between adjacent segments so sharp bends stay watertight.
+          positions.push(prev_x1, prev_y1, prev_x2, prev_y2, lx0, ly0, rx0, ry0)
+          indices.push(base, base + 2, base + 1, base + 1, base + 2, base + 3)
+          base += 4
+        end
+
+        positions.push(lx0, ly0, rx0, ry0, rx1, ry1, lx1, ly1)
+        indices.push(base, base + 1, base + 2, base, base + 2, base + 3)
+        base += 4
+
+        prev_x1, prev_y1, prev_x2, prev_y2 = lx1, ly1, rx1, ry1
+        has_prev = true
+      end
+      return if indices.empty?
+
+      uvs = Array(Float32).new(positions.size, 0_f32)
+      mesh = Graphics::Mesh.new(
+        Graphics::Stream(Float32).new(positions),
+        Graphics::Stream(Float32).new(uvs),
+        Graphics::Stream(UInt32).new(indices),
+      )
+      canvas.draw_mesh(mesh, solid_material(color))
+    end
+
     # The item as patched by a pending `SetItem`.
     def self.patch(item : Item, changes : Hash(String, JSON::Any)) : Item
       Item.from_json_any(JSON::Any.new(item.to_json_any(full: true).as_h.merge(changes)))

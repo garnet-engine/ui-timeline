@@ -69,31 +69,41 @@ module Garnet::UI::Timeline
     @modifiers = Garnet::Input::Modifiers::None
     @tracks : Array(String)? = nil
     @labels : Chrome::TextCache
+    @drag_revision = 0_u64
+    @plot_cache : Graphics::Drawing? = nil
+    @plot_cache_key : UInt64? = nil
 
     def initialize(@document : Document, family : Text::FontFamily, *,
                    @selection : Selection = Selection.new, @playhead : Playhead = Playhead.new,
                    @time_axis : TimeAxis = TimeAxis.new(min_start: nil), @value_axis : ValueAxis = ValueAxis.new,
-                   @snap : SnapSettings = SnapSettings.new, @palette : Palette = Palette.dark)
+                   @snap : SnapSettings = SnapSettings.new, @palette : Palette = Palette.dark,
+                   show_toolbar : Bool = true)
       @labels = Chrome::TextCache.new(family, 10_f32, @palette.dim_text)
       @entity = Widgets.panel(Style.new(layout: L::Style.new(direction: :column, grow: 1, min_width: 0, min_height: 0),
         background: @palette.background, clip: true))
       @entity << Semantics.new(:navigation, "Curve editor", test_id: "curve-editor")
-      toolbar = Chrome.toolbar(@palette)
-      toolbar << Chrome.button("All", family, @palette, "curve-editor-frame-all", width: 32) { frame_all }
-      toolbar << Chrome.button("Sel", family, @palette, "curve-editor-frame-selection", width: 32) { frame_selection }
-      Animation::CurveInterpolation.each do |mode|
-        name = mode.to_s.underscore
-        toolbar << Chrome.button(name.capitalize, family, @palette, "curve-editor-interpolation-#{name}", width: 56) do
-          apply(Edits.interpolation(document, selection.ids, mode))
+      if show_toolbar
+        toolbar = Chrome.toolbar(@palette)
+        toolbar << Chrome.button("Fit All", family, @palette, "curve-editor-frame-all", width: 46) { frame_all }
+        toolbar << Chrome.button("Fit Sel", family, @palette, "curve-editor-frame-selection", width: 46) { frame_selection }
+        toolbar << toolbar_caption("Interp:", family)
+        Animation::CurveInterpolation.each do |mode|
+          name = mode.to_s.underscore
+          caption = mode.constant? ? "Step" : name.capitalize
+          toolbar << Chrome.button(caption, family, @palette, "curve-editor-interpolation-#{name}", width: 48) do
+            apply_interpolation(mode)
+          end
         end
-      end
-      Animation::TangentMode.each do |mode|
-        name = mode.to_s.underscore
-        toolbar << Chrome.button(name.capitalize, family, @palette, "curve-editor-tangent-#{name}", width: 52) do
-          apply(Edits.tangent_mode(document, selection.ids, mode))
+        toolbar << toolbar_caption("Handle:", family)
+        Animation::TangentMode.each do |mode|
+          name = mode.to_s.underscore
+          caption = mode.linear? ? "Straight" : name.capitalize
+          toolbar << Chrome.button(caption, family, @palette, "curve-editor-tangent-#{name}", width: 52) do
+            apply_tangent_mode(mode)
+          end
         end
+        @entity << toolbar
       end
-      @entity << toolbar
       @plot = Widgets.panel(Style.new(layout: L::Style.new(grow: 1, min_height: 0, basis: 0), clip: true))
       @plot << Interactive.new
       @plot << KeyInputHost.new(self)
@@ -124,6 +134,16 @@ module Garnet::UI::Timeline
     def frame_selection : Nil
       keys = shown_keys.select { |item| selection.includes?(item.id) }
       frame(keys.empty? ? shown_keys : keys)
+    end
+
+    # Sets curve interpolation mode on the selected keys.
+    def apply_interpolation(mode : Animation::CurveInterpolation) : Bool
+      apply(Edits.interpolation(document, selection.ids, mode))
+    end
+
+    # Sets tangent handle mode on the selected keys.
+    def apply_tangent_mode(mode : Animation::TangentMode) : Bool
+      apply(Edits.tangent_mode(document, selection.ids, mode))
     end
 
     # The plot-local position of key *id*, or `nil` if it isn't shown.
@@ -355,6 +375,7 @@ module Garnet::UI::Timeline
       end
       drag.ops = ops
       drag.changed = Chrome.preview(document, ops)[0]
+      @drag_revision &+= 1
     end
 
     private def update_handle(drag : Drag) : Nil
@@ -364,11 +385,13 @@ module Garnet::UI::Timeline
       ops = Edits.tangent(document, anchor.id, drag.kind.in_handle? ? :in : :out, dt, dv)
       drag.ops = ops
       drag.changed = Chrome.preview(document, ops)[0]
+      @drag_revision &+= 1
     end
 
     private def finish : Nil
       drag = @drag || return
       @drag = nil
+      @drag_revision &+= 1
       case drag.kind
       when .box?
         if drag.moved?
@@ -401,55 +424,158 @@ module Garnet::UI::Timeline
       extend_selection? ? selection.add(found) : selection.set(found)
     end
 
+    private def toolbar_caption(text : String, family : Text::FontFamily) : Entity
+      Widgets.label(Label.new(text, family, 10_f32, @palette.dim_text),
+        Style.new(layout: L::Style.new(shrink: 0, padding: 3_f32)))
+    end
+
     private def paint(canvas : Graphics::Recorder, width : Float32, height : Float32) : Nil
       @width, @height = width.to_f64, height.to_f64
-      canvas.fill(Chrome.rect(0, 0, width, height), palette.background)
+      key = plot_cache_key(width, height)
+      cached = @plot_cache
+      if cached.nil? || @plot_cache_key != key
+        cached = build_static_plot(width, height)
+        @plot_cache = cached
+        @plot_cache_key = key
+      end
+      canvas.draw(cached)
+
+      if (drag = @drag) && drag.kind.box? && drag.moved?
+        x0, y0 = drag.origin
+        x1, y1 = drag.current
+        Chrome.fill_rect(canvas, {x0, x1}.min, {y0, y1}.min, (x1 - x0).abs, (y1 - y0).abs, palette.box)
+      end
+      x = time_axis.x(playhead.time)
+      Chrome.fill_rect(canvas, x - 0.75, 0, 1.5, height, palette.playhead)
+    end
+
+    private def plot_cache_key(width : Float32, height : Float32) : UInt64
+      {
+        width.round(1),
+        height.round(1),
+        document.revision,
+        selection.revision,
+        @drag_revision,
+        (time_axis.start * 1000.0).round.to_i64,
+        (time_axis.pixels_per_second * 100.0).round.to_i64,
+        (value_axis.top * 1000.0).round.to_i64,
+        (value_axis.pixels_per_unit * 100.0).round.to_i64,
+        @tracks,
+      }.hash
+    end
+
+    private def build_static_plot(width : Float32, height : Float32) : Graphics::Drawing
+      rec = Graphics::Recorder.new
+      Chrome.fill_rect(rec, 0, 0, width, height, palette.background)
+      paint_grid(rec, width, height)
+      paint_curves(rec)
+      rec.take
+    end
+
+    private def paint_grid(canvas : Graphics::Recorder, width : Float32, height : Float32) : Nil
+      major_lines = [] of Tuple(Float32, Float32, Float32, Float32)
+      minor_lines = [] of Tuple(Float32, Float32, Float32, Float32)
+      labels = [] of Tuple(String, Float64, Float64)
+
       from, to = time_axis.time(0.0), time_axis.time(@width)
       document.ruler.ticks(from, to, time_axis.pixels_per_second).each do |tick|
-        x = time_axis.x(tick.time)
-        canvas.stroke(Chrome.line(x, 0, x, height), tick.major ? palette.grid_major : palette.grid_minor, Vector::Stroke.new(width: 1.0))
-        tick.label.try { |label| draw_label(canvas, label, x + 3, height - 14) }
+        x = time_axis.x(tick.time).to_f32
+        (tick.major ? major_lines : minor_lines) << {x - 0.5_f32, 0_f32, 1_f32, height}
+        tick.label.try { |label| labels << {label, x.to_f64 + 3.0, @height - 14.0} }
       end
+
       top, bottom = value_axis.value(0.0), value_axis.value(@height)
       step = value_step(top - bottom)
       value = (bottom / step).ceil * step
       while value <= top
-        y = value_axis.y(value)
+        y = value_axis.y(value).to_f32
         major = ((value / step).round.to_i64 % 5).zero?
-        canvas.stroke(Chrome.line(0, y, width, y), major ? palette.grid_major : palette.grid_minor, Vector::Stroke.new(width: 1.0))
-        draw_label(canvas, value.round(6).to_s, 3, y - 12) if major
+        (major ? major_lines : minor_lines) << {0_f32, y - 0.5_f32, width, 1_f32}
+        labels << {value.round(6).to_s, 3.0, y.to_f64 - 12.0} if major
         value += step
       end
-      zero = value_axis.y(0.0)
-      canvas.stroke(Chrome.line(0, zero, width, zero), palette.dim_text, Vector::Stroke.new(width: 1.0)) if 0 <= zero <= @height
 
+      Chrome.draw_quads(canvas, minor_lines, palette.grid_minor)
+      Chrome.draw_quads(canvas, major_lines, palette.grid_major)
+      zero = value_axis.y(0.0)
+      Chrome.fill_rect(canvas, 0, zero - 0.5, width, 1.0, palette.dim_text) if 0 <= zero <= @height
+      labels.each { |(text, lx, ly)| draw_label(canvas, text, lx, ly) }
+    end
+
+    private def paint_curves(canvas : Graphics::Recorder) : Nil
       tracks.each_with_index do |id, index|
         track = document.track?(id) || next
         color = palette.track_color(track, index)
         color = Chrome.dim(color) unless document.active?(id)
         curve = preview_curve(id)
         next if curve.empty?
-        path = Vector::Path.build do |pen|
-          x = 0.0
-          pen.move_to(0_f32, value_axis.y(curve.sample(time_axis.time(0.0))).to_f32)
-          while x <= @width
-            x += 2.0
-            pen.line_to(x.to_f32, value_axis.y(curve.sample(time_axis.time(x))).to_f32)
-          end
-        end
-        canvas.stroke(path, color, Vector::Stroke.new(width: 1.5))
+        points = sample_curve_points(curve)
+        Chrome.draw_polyline(canvas, points, 1.75_f32, color)
         paint_keys(canvas, id, curve, color)
       end
-      if (drag = @drag) && drag.kind.box? && drag.moved?
-        x0, y0 = drag.origin
-        x1, y1 = drag.current
-        canvas.fill(Chrome.rect({x0, x1}.min, {y0, y1}.min, (x1 - x0).abs, (y1 - y0).abs), palette.box)
+    end
+
+    private def sample_curve_points(curve : Animation::Curve) : Array(Tuple(Float32, Float32))
+      keys = curve.keys
+      return [] of Tuple(Float32, Float32) if keys.empty?
+      points = [] of Tuple(Float32, Float32)
+      first_x = time_axis.x(keys.first.time)
+      first_y = value_axis.y(keys.first.value).to_f32
+      if first_x > 0.0
+        points << {0_f32, first_y}
       end
-      x = time_axis.x(playhead.time)
-      canvas.stroke(Chrome.line(x, 0, x, height), palette.playhead, Vector::Stroke.new(width: 1.5))
+      points << {first_x.clamp(0.0, @width).to_f32, value_axis.y(curve.sample(time_axis.time(first_x.clamp(0.0, @width)))).to_f32}
+
+      (0...(keys.size - 1)).each do |idx|
+        k0, k1 = keys[idx], keys[idx + 1]
+        x0, x1 = time_axis.x(k0.time), time_axis.x(k1.time)
+        next if x1 < 0.0 || x0 > @width
+        append_segment_points(points, curve, k0, k1, x0, x1)
+      end
+
+      last_x = time_axis.x(keys.last.time)
+      last_y = value_axis.y(keys.last.value).to_f32
+      if last_x < @width
+        points << {last_x.clamp(0.0, @width).to_f32, last_y}
+        points << {@width.to_f32, last_y}
+      end
+      points
+    end
+
+    private def append_segment_points(
+      points : Array(Tuple(Float32, Float32)),
+      curve : Animation::Curve,
+      k0 : Animation::CurveKey,
+      k1 : Animation::CurveKey,
+      x0 : Float64,
+      x1 : Float64,
+    ) : Nil
+      case k0.interpolation
+      when .constant?
+        y0 = value_axis.y(k0.value).to_f32
+        y1 = value_axis.y(k1.value).to_f32
+        cx1 = x1.clamp(0.0, @width).to_f32
+        points << {cx1, y0}
+        points << {cx1, y1}
+      when .linear?
+        cx1 = x1.clamp(0.0, @width)
+        points << {cx1.to_f32, value_axis.y(curve.sample(time_axis.time(cx1))).to_f32}
+      else
+        lo = {x0, 0.0}.max
+        hi = {x1, @width}.min
+        span = hi - lo
+        steps = {(span / 4.0).ceil.to_i, 1}.max.clamp(1, 64)
+        (1..steps).each do |step|
+          px = lo + span * (step.to_f64 / steps)
+          points << {px.to_f32, value_axis.y(curve.sample(time_axis.time(px))).to_f32}
+        end
+      end
     end
 
     private def paint_keys(canvas : Graphics::Recorder, track : String, curve : Animation::Curve, color : Garnet::Color) : Nil
+      normal_keys = [] of Tuple(Float32, Float32, Float32, Float32)
+      selected_keys = [] of Tuple(Float32, Float32, Float32, Float32)
+      handles = [] of Tuple(Float32, Float32, Float32, Float32)
       document.items_on(track).select(&.kind.key?).each do |original|
         item = display(original)
         x, y = time_axis.x(item.time), value_axis.y(item.value)
@@ -460,12 +586,16 @@ module Garnet::UI::Timeline
             next if side == 0 && !(index > 0 && curve.keys[index - 1].interpolation.bezier?)
             next if side == 1 && !item.interpolation.bezier?
             hx, hy = time_axis.x(handle[0]), value_axis.y(handle[1])
-            canvas.stroke(Chrome.line(x, y, hx, hy), palette.dim_text, Vector::Stroke.new(width: 1.0))
-            canvas.fill(Vector::Path.circle(hx.to_f32, hy.to_f32, 3.5_f32), palette.text)
+            Chrome.draw_polyline(canvas, [{x.to_f32, y.to_f32}, {hx.to_f32, hy.to_f32}], 1_f32, palette.dim_text)
+            handles << {(hx - 3.5).to_f32, (hy - 3.5).to_f32, 7_f32, 7_f32}
           end
         end
-        canvas.fill(Chrome.rect(x - 4, y - 4, 8, 8), selected ? palette.selected : color)
+        box = {(x - 4.0).to_f32, (y - 4.0).to_f32, 8_f32, 8_f32}
+        (selected ? selected_keys : normal_keys) << box
       end
+      Chrome.draw_quads(canvas, normal_keys, color)
+      Chrome.draw_quads(canvas, selected_keys, palette.selected)
+      Chrome.draw_quads(canvas, handles, palette.text)
     end
 
     private def draw_label(canvas : Graphics::Recorder, text : String, x : Float64, y : Float64) : Nil

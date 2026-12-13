@@ -97,6 +97,17 @@ describe TL::CurveEditor do
     harness.try &.close
   end
 
+  it "applies external interpolation and tangent controls to the selected key" do
+    harness = CurveHarness.new
+    harness.driver.pointer_click(*harness.key("b"))
+    harness.editor.apply_interpolation(:constant).should be_true
+    harness.document.item("b").interpolation.constant?.should be_true
+    harness.editor.apply_tangent_mode(:flat).should be_true
+    harness.document.item("b").tangent_mode.flat?.should be_true
+  ensure
+    harness.try &.close
+  end
+
   it "sets interpolation and tangent modes on the selection from the toolbar" do
     harness = CurveHarness.new
     harness.driver.pointer_click(*harness.key("b"))
