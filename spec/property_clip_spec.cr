@@ -134,3 +134,16 @@ describe "timeline host edits" do
     document.tracks.should be_empty
   end
 end
+
+describe TL::ClipProjection do
+  it "retimes held sprite keys without losing the underlying asset reference" do
+    track = A::PropertyTrack.new("sprite.sheet", [A::PropertyKeyframe.held(0.0, JSON::Any.new("idle")),
+                                                  A::PropertyKeyframe.held(1.0, JSON::Any.new("walk"))])
+    clip = door_clip.with(tracks: [track])
+    document = TL::ClipProjection.document(clip)
+    document.apply(TL::Edits.move(document, [TL::ClipProjection.key_id("sprite.sheet", 0, 1.0)], 0.25))
+    moved = TL::ClipProjection.clip(document, clip)
+    moved.held_values(1.1)["sprite.sheet"].as_s.should eq("idle")
+    moved.held_values(1.25)["sprite.sheet"].as_s.should eq("walk")
+  end
+end

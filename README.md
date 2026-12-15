@@ -138,3 +138,8 @@ crystal spec
 
 The specs cover the operations and their inverses, edits, snapping and
 ruler ticks, and drive both widgets with `UI::TestDriver`.
+
+Pass `cue_lanes: true` to TimelineView to show separate time, event and
+marker rows. Cues at the same time remain independently selectable and the
+time row stays available for scrubbing. ClipProjection preserves held JSON
+values when retiming keys and pasting them on a held track.

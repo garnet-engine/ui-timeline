@@ -246,3 +246,16 @@ describe TL::TimelineView do
     scrolled.try &.close
   end
 end
+
+describe TL::TimelineView do
+  it "selects coincident events and markers on separate rows without blocking ruler scrubbing" do
+    document = TL::Document.new(TL::Ruler.new(duration: 2.0), [] of TL::Track, [
+      TL::Item.new("e", :marker, nil, 1.0, label: "splash", data: JSON.parse(%({"type":"event"}))),
+      TL::Item.new("m", :marker, nil, 1.0, label: "crest", data: JSON.parse(%({"type":"marker"}))),
+    ])
+    view = TL::TimelineView.new(document, timeline_font, axis: TL::TimeAxis.new(100.0, 0.0), cue_lanes: true)
+    view.cue_at(100.0, 28.0).try(&.id).should eq("e")
+    view.cue_at(100.0, 45.0).try(&.id).should eq("m")
+    view.cue_at(100.0, 8.0).should be_nil
+  end
+end
