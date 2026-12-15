@@ -94,7 +94,8 @@ module Garnet::UI::Timeline
                    @axis : TimeAxis = TimeAxis.new, @snap : SnapSettings = SnapSettings.new,
                    @palette : Palette = Palette.dark, @row_height : Float64 = 24.0,
                    @header_width : Float64 = 180.0, @ruler_height : Float64 = 24.0,
-                   show_toolbar : Bool = true)
+                   show_toolbar : Bool = true, @cue_lanes : Bool = false)
+      @ruler_height = 54.0 if @cue_lanes
       @labels = Chrome::TextCache.new(family, 11_f32, @palette.text)
       @dim_labels = Chrome::TextCache.new(family, 10_f32, @palette.dim_text)
       @entity = Widgets.panel(Style.new(layout: L::Style.new(direction: :column, grow: 1, min_width: 0, min_height: 0),
@@ -123,7 +124,18 @@ module Garnet::UI::Timeline
       body = Widgets.panel(Style.new(layout: L::Style.new(direction: :row, grow: 1, min_height: 0, basis: 0)))
       headers = Widgets.panel(Style.new(layout: L::Style.new(direction: :column, width: L::Length.points(@header_width), shrink: 0),
         background: @palette.row))
-      headers << Widgets.panel(Style.new(layout: L::Style.new(height: L::Length.points(@ruler_height), shrink: 0)))
+      header = Widgets.panel(Style.new(layout: L::Style.new(height: L::Length.points(@ruler_height), shrink: 0)))
+      if @cue_lanes
+        header << ContentPaint.new do |canvas, _, _|
+          {"Time", "Events", "Markers"}.each_with_index do |name, i|
+            canvas.save do
+              canvas.translate(9_f32, 2_f32 + i * 18_f32)
+              canvas.draw(@dim_labels[name])
+            end
+          end
+        end
+      end
+      headers << header
       @rows_panel = Widgets.panel(Style.new(layout: L::Style.new(grow: 1, min_height: 0, basis: 0), clip: true))
       headers << @rows_panel
       body << headers
@@ -340,12 +352,23 @@ module Garnet::UI::Timeline
       {dx, (scroll_y - before).to_f32}
     end
 
+    private def cue_y(item : Item) : Float64
+      return @ruler_height - 5 unless @cue_lanes
+      item.data.as_h?.try(&.["type"]?).try(&.as_s?) == "event" ? 27.0 : 45.0
+    end
+
+    def cue_at(x : Float64, y : Float64) : Item?
+      document.items_on(nil).reverse.find do |item|
+        (!@cue_lanes || (cue_y(item) - y).abs < 9) && (axis.x(item.time) - x).abs <= GRAB && !document.locked?(item.track)
+      end
+    end
+
     private def wire_ruler : Nil
       state = @ruler[Interactive].state
       state.on(:pointer_down) do |event|
         point = event.local_position || next
         x = point[0].to_f64
-        marker = document.items_on(nil).reverse.find { |item| (axis.x(item.time) - x).abs <= GRAB && !document.locked?(item.track) }
+        marker = cue_at(x, point[1].to_f64)
         if marker
           selection.set([marker.id]) unless selection.includes?(marker.id)
           @drag = Drag.new(DragKind::Marker, marker.id, {x, point[1].to_f64})
@@ -513,16 +536,20 @@ module Garnet::UI::Timeline
         item = display(region)
         Chrome.fill_rect(canvas, axis.x(item.time), 0, item.length * axis.pixels_per_second, height, palette.region)
       end
+      tick_height = @cue_lanes ? 18_f32 : height
+      if @cue_lanes
+        Chrome.fill_rect(canvas, 0, 18, width, 18, palette.row_alternate)
+      end
       major_ticks = [] of Tuple(Float32, Float32, Float32, Float32)
       minor_ticks = [] of Tuple(Float32, Float32, Float32, Float32)
       tick_labels = [] of Tuple(String, Float32)
       document.ruler.ticks(from, to, axis.pixels_per_second).each do |tick|
         x = axis.x(tick.time).to_f32
         if tick.major
-          major_ticks << {x - 0.5_f32, 0_f32, 1_f32, height}
+          major_ticks << {x - 0.5_f32, 0_f32, 1_f32, tick_height}
         else
-          y0 = (height * 0.6_f32)
-          minor_ticks << {x - 0.5_f32, y0, 1_f32, height - y0}
+          y0 = (tick_height * 0.6_f32)
+          minor_ticks << {x - 0.5_f32, y0, 1_f32, tick_height - y0}
         end
         tick.label.try { |label| tick_labels << {label, x + 3_f32} }
       end
@@ -538,10 +565,11 @@ module Garnet::UI::Timeline
         item = display(marker)
         x = axis.x(item.time)
         color = selection.includes?(item.id) ? palette.selected : palette.marker
-        canvas.fill(Chrome.diamond(x, height - 5, 5), color)
+        cy = cue_y(item).to_f32
+        canvas.fill(Chrome.diamond(x, cy, 5), color)
         unless item.label.empty?
           canvas.save do
-            canvas.translate(x.to_f32 + 6_f32, height - 14_f32)
+            canvas.translate(x.to_f32 + 6_f32, cy - 7_f32)
             canvas.draw(@labels[item.label])
           end
         end

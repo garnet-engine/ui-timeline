@@ -72,7 +72,7 @@ module Garnet::UI::Timeline
             items << Item.new(key_id(track.path, component, frame.time), :key, track_id(track.path, component, track.arity),
               frame.time, value: key.value, interpolation: key.interpolation, tangent_mode: key.tangent_mode,
               in_slope: key.in_slope, out_slope: key.out_slope, in_weight: key.in_weight, out_weight: key.out_weight,
-              data: key_data(track.path, component, frame.time))
+              data: key_data(track.path, component, frame.time, frame.literal))
           end
         end
       end
@@ -147,8 +147,17 @@ module Garnet::UI::Timeline
       base.with(tracks: tracks, events: events, markers: markers)
     end
 
+    private def self.read_held_track(document : Document, track : Animation::PropertyTrack) : Animation::PropertyTrack?
+      frames = document.items_on(track_id(track.path)).select(&.kind.key?).map do |item|
+        literal = field(item.data, "literal") || track.held_value(item.time)
+        Animation::PropertyKeyframe.held(item.time, literal)
+      end
+      Animation::PropertyTrack.new(track.path, frames) unless frames.empty?
+    end
+
     private def self.read_track(document : Document, track : Animation::PropertyTrack,
                                 projected : Hash(String, Item)) : Animation::PropertyTrack?
+      return read_held_track(document, track) if track.held?
       arity = track.arity
       keyed = Array(Array(Item)).new(arity) do |component|
         id = track_id(track.path, component, arity)
@@ -254,8 +263,10 @@ module Garnet::UI::Timeline
       JSON::Any.new({"path" => JSON::Any.new(path), "component" => JSON::Any.new(component.try(&.to_i64))})
     end
 
-    private def self.key_data(path : String, component : Int32, time : Float64) : JSON::Any
-      JSON::Any.new({"path" => JSON::Any.new(path), "component" => JSON::Any.new(component.to_i64), "origin" => JSON::Any.new(time)})
+    private def self.key_data(path : String, component : Int32, time : Float64, literal : JSON::Any?) : JSON::Any
+      data = {"path" => JSON::Any.new(path), "component" => JSON::Any.new(component.to_i64), "origin" => JSON::Any.new(time)}
+      data["literal"] = literal if literal
+      JSON::Any.new(data)
     end
   end
 end
