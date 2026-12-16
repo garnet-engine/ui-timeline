@@ -18,6 +18,15 @@ private def track_of(clip : A::PropertyClip, path : String) : A::PropertyTrack
 end
 
 describe TL::ClipProjection do
+  it "retimes the full event window without losing its typed data or receiver" do
+    cue = A::ClipEvent.new(0.25, "step", data: JSON.parse(%({"floor":"stone"})), duration: 0.5, receiver: "boots")
+    clip = door_clip.with(events: [cue])
+    document = TL::ClipProjection.document(clip)
+    document.item("event:0").end_time.should eq(0.75)
+    document.apply(TL::Edits.move(document, ["event:0"], 0.25))
+    TL::ClipProjection.clip(document, clip).events.should eq([cue.copy_with(time: 0.5)])
+  end
+
   it "shows tracks, components, keys, events and markers and reads an unchanged document back unchanged" do
     clip = door_clip
     document = TL::ClipProjection.document(clip)

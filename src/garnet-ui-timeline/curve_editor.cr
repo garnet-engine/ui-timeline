@@ -60,6 +60,47 @@ module Garnet::UI::Timeline
     getter snap : SnapSettings
     getter palette : Palette
 
+    getter? normalized = false
+    @ranges = {} of String => Tuple(Float64, Float64)
+    @ghosts = {} of String => Animation::Curve
+
+    # Freeze scales during a drag so the edited key stays under the pointer.
+    def normalized=(enabled : Bool)
+      @normalized = enabled
+      @ranges.clear
+      @plot_cache_key = nil
+      frame_all
+    end
+
+    def ghost? : Bool
+      !@ghosts.empty?
+    end
+
+    def capture_ghost : Nil
+      @ghosts.clear
+      tracks.each { |id| @ghosts[id] = Animation::Curve.new(document.curve(id).keys.dup) }
+      @plot_cache_key = nil
+    end
+
+    def clear_ghost : Nil
+      @ghosts.clear
+      @plot_cache_key = nil
+    end
+
+    private def scale_for(id : String?) : Tuple(Float64, Float64)
+      return {0.0, 1.0} unless @normalized && id
+      @ranges[id] ||= begin
+        low, high = document.curve(id).value_range || {0.0, 1.0}
+        high - low < 1e-9 ? {low - 0.5, 1.0} : {low, high - low}
+      end
+    end
+
+    private def axis_for(id : String?) : ValueAxis
+      return value_axis unless @normalized
+      offset, scale = scale_for(id)
+      ValueAxis.new(value_axis.pixels_per_unit / scale, value_axis.top * scale + offset)
+    end
+
     @plot : Entity
     @drag : Drag? = nil
     @width = 600.0
@@ -151,7 +192,7 @@ module Garnet::UI::Timeline
       item = document.item?(id) || return
       return unless item.kind.key? && tracks.includes?(item.track)
       item = display(item)
-      {time_axis.x(item.time), value_axis.y(item.value)}
+      {time_axis.x(item.time), axis_for(item.track).y(item.value)}
     end
 
     # The plot-local position of key *id*'s `:in` or `:out` handle, if it has one.
@@ -161,7 +202,7 @@ module Garnet::UI::Timeline
       curve = preview_curve(track)
       index = curve.keys.index { |key| key.time == display(item).time } || return
       point = side == :in ? curve.in_handle(index) : curve.out_handle(index)
-      point.try { |(time, value)| {time_axis.x(time), value_axis.y(value)} }
+      point.try { |(time, value)| {time_axis.x(time), axis_for(track).y(value)} }
     end
 
     def value_text : String?
@@ -257,11 +298,13 @@ module Garnet::UI::Timeline
     private def frame(keys : Array(Item)) : Nil
       return if keys.empty?
       start, finish = keys.min_of(&.time), keys.max_of(&.time)
-      low, high = keys.min_of(&.value), keys.max_of(&.value)
+      @ranges.clear if @normalized
+      low, high = @normalized ? {0.0, 1.0} : {keys.min_of(&.value), keys.max_of(&.value)}
       keys.map(&.track).uniq!.each do |track|
         next unless track
         if range = document.curve(track).value_range(start, finish)
-          low, high = {low, range[0]}.min, {high, range[1]}.max
+          offset, scale = scale_for(track)
+          low, high = {low, (range[0] - offset) / scale}.min, {high, (range[1] - offset) / scale}.max
         end
       end
       if finish - start < 1e-9
@@ -366,11 +409,12 @@ module Garnet::UI::Timeline
       time = snap.snap(anchor.time + raw_time, document, time_axis.pixels_per_second,
         playhead: playhead.time, exclude: keys.map(&.id)).time
       delta_time = {time - anchor.time, -keys.min_of(&.time)}.max
-      delta_value = snap.snap_value(anchor.value + raw_value) - anchor.value
+      scale = scale_for(anchor.track)[1]
+      delta_value = (snap.snap_value(anchor.value + raw_value * scale) - anchor.value) / scale
       ops = keys.map do |item|
         Operation::SetItem.new(item.id, {
           "time"  => JSON::Any.new(item.time + delta_time),
-          "value" => JSON::Any.new(item.value + delta_value),
+          "value" => JSON::Any.new(item.value + delta_value * scale_for(item.track)[1]),
         }).as(Operation)
       end
       drag.ops = ops
@@ -381,7 +425,7 @@ module Garnet::UI::Timeline
     private def update_handle(drag : Drag) : Nil
       anchor = drag.anchor.try { |id| document.item?(id) } || return
       dt = time_axis.time(drag.current[0]) - anchor.time
-      dv = value_axis.value(drag.current[1]) - anchor.value
+      dv = axis_for(anchor.track).value(drag.current[1]) - anchor.value
       ops = Edits.tangent(document, anchor.id, drag.kind.in_handle? ? :in : :out, dt, dv)
       drag.ops = ops
       drag.changed = Chrome.preview(document, ops)[0]
@@ -509,13 +553,17 @@ module Garnet::UI::Timeline
         color = Chrome.dim(color) unless document.active?(id)
         curve = preview_curve(id)
         next if curve.empty?
-        points = sample_curve_points(curve)
+        axis = axis_for(id)
+        if ghost = @ghosts[id]?
+          Chrome.draw_polyline(canvas, sample_curve_points(ghost, axis), 1.25_f32, Chrome.dim(color, 0.35_f32))
+        end
+        points = sample_curve_points(curve, axis)
         Chrome.draw_polyline(canvas, points, 1.75_f32, color)
         paint_keys(canvas, id, curve, color)
       end
     end
 
-    private def sample_curve_points(curve : Animation::Curve) : Array(Tuple(Float32, Float32))
+    private def sample_curve_points(curve : Animation::Curve, value_axis : ValueAxis) : Array(Tuple(Float32, Float32))
       keys = curve.keys
       return [] of Tuple(Float32, Float32) if keys.empty?
       points = [] of Tuple(Float32, Float32)
@@ -530,7 +578,7 @@ module Garnet::UI::Timeline
         k0, k1 = keys[idx], keys[idx + 1]
         x0, x1 = time_axis.x(k0.time), time_axis.x(k1.time)
         next if x1 < 0.0 || x0 > @width
-        append_segment_points(points, curve, k0, k1, x0, x1)
+        append_segment_points(points, curve, k0, k1, x0, x1, value_axis)
       end
 
       last_x = time_axis.x(keys.last.time)
@@ -549,6 +597,7 @@ module Garnet::UI::Timeline
       k1 : Animation::CurveKey,
       x0 : Float64,
       x1 : Float64,
+      value_axis : ValueAxis,
     ) : Nil
       case k0.interpolation
       when .constant?
@@ -573,6 +622,7 @@ module Garnet::UI::Timeline
     end
 
     private def paint_keys(canvas : Graphics::Recorder, track : String, curve : Animation::Curve, color : Garnet::Color) : Nil
+      value_axis = axis_for(track)
       normal_keys = [] of Tuple(Float32, Float32, Float32, Float32)
       selected_keys = [] of Tuple(Float32, Float32, Float32, Float32)
       handles = [] of Tuple(Float32, Float32, Float32, Float32)

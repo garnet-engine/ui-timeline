@@ -77,8 +77,9 @@ module Garnet::UI::Timeline
         end
       end
       clip.events.each_with_index do |event, index|
-        data = {"type" => JSON::Any.new("event"), "payload" => JSON::Any.new(event.payload)}
-        items << Item.new("event:#{index}", :marker, nil, event.time, label: event.name, data: JSON::Any.new(data))
+        data = event.to_json_any.as_h
+        data["type"] = JSON::Any.new("event")
+        items << Item.new("event:#{index}", :marker, nil, event.time, length: event.duration, label: event.name, data: JSON::Any.new(data))
       end
       clip.markers.each do |marker|
         items << Item.new("marker:#{marker.name}", :marker, nil, marker.time, label: marker.name,
@@ -139,7 +140,8 @@ module Garnet::UI::Timeline
         next unless item.kind.marker?
         case field(item.data, "type").try(&.as_s?)
         when "event"
-          events << Animation::ClipEvent.new(item.time, item.label, field(item.data, "payload").try(&.as_s?))
+          events << Animation::ClipEvent.new(item.time, item.label, field(item.data, "payload").try(&.as_s?),
+            field(item.data, "data"), item.length, field(item.data, "receiver").try(&.as_s?))
         when "marker"
           markers << Animation::ClipMarker.new(item.time, item.label)
         end

@@ -167,3 +167,26 @@ describe TL::CurveEditor do
     harness.try &.close
   end
 end
+
+describe TL::CurveEditor do
+  it "normalizes unrelated units on screen and keeps reference curves out of the document" do
+    harness = CurveHarness.new
+    editor = harness.editor
+    document = harness.document
+    document.apply([TL::Operation::SetItem.new("b", {"value" => JSON::Any.new(250.0)})] of TL::Operation)
+    revision = document.revision
+    editor.normalized = true
+    editor.capture_ghost
+    editor.ghost?.should be_true
+    harness.driver.refresh
+    high = editor.key_position("b") || fail "Missing high key"
+    low = editor.key_position("a") || fail "Missing low key"
+    middle = editor.key_position("d") || fail "Missing constant key"
+    middle[1].should be_close((low[1] + high[1]) / 2, 0.01)
+    editor.clear_ghost
+    editor.ghost?.should be_false
+    editor.normalized = false
+    document.item("b").value.should eq(250.0)
+    document.revision.should eq(revision)
+  end
+end

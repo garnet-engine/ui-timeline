@@ -566,6 +566,11 @@ module Garnet::UI::Timeline
         x = axis.x(item.time)
         color = selection.includes?(item.id) ? palette.selected : palette.marker
         cy = cue_y(item).to_f32
+        if item.length > 0
+          finish = axis.x(item.end_time)
+          Chrome.fill_rect(canvas, x, cy - 5, finish - x, 10, Chrome.dim(color, 0.22_f32))
+          Chrome.fill_rect(canvas, finish - 1, cy - 5, 2, 10, color)
+        end
         canvas.fill(Chrome.diamond(x, cy, 5), color)
         unless item.label.empty?
           canvas.save do
@@ -611,6 +616,9 @@ module Garnet::UI::Timeline
         if item.kind.region?
           Chrome.fill_rect(canvas, axis.x(item.time), 0, item.length * axis.pixels_per_second, height, Chrome.dim(palette.region, 0.5_f32))
         else
+          if item.length > 0
+            Chrome.fill_rect(canvas, axis.x(item.time), 0, item.length * axis.pixels_per_second, height, Chrome.dim(palette.marker, 0.08_f32))
+          end
           marker_lines << {(axis.x(item.time) - 0.5).to_f32, 0_f32, 1_f32, height}
         end
       end
