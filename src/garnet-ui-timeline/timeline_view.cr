@@ -70,6 +70,8 @@ module Garnet::UI::Timeline
     getter active_row : Int32 = 0
     getter row_height : Float64
     getter header_width : Float64
+    # Hosts can supply thumbnails from their existing texture cache.
+    property thumbnail : Proc(Item, Graphics::TextureRegion?)?
     # Moving, trimming and removing push later items on the same track.
     property? ripple : Bool = false
 
@@ -410,6 +412,7 @@ module Garnet::UI::Timeline
         kind, item = hit(x, y)
         if item
           @active_row = document.rows.index { |row| row.track.id == item.track } || active_row
+          playhead.time = item.time if item.track && document.track?(item.track.to_s).try(&.kind.==("sprite"))
           if extend_selection?
             selection.toggle(item.id)
           elsif !selection.includes?(item.id)
@@ -667,6 +670,13 @@ module Garnet::UI::Timeline
         if selected
           canvas.stroke(Vector::Path.build { |path| path.rect(x.to_f32, (y + 3).to_f32, w.to_f32, (row_height - 7).to_f32) },
             palette.selected, Vector::Stroke.new(width: 1.5))
+        end
+        if item.kind.clip? && w > 42 && (region = @thumbnail.try(&.call(item)))
+          size = row_height - 9
+          canvas.save do
+            canvas.translate(x + w - size - 2, y + 4)
+            canvas.draw_image(region, size, size)
+          end
         end
         if !item.label.empty? && w > 24
           canvas.save do

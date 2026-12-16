@@ -155,3 +155,9 @@ edits the document. Frame all to recalculate the ranges after a large edit.
 Event markers can have a nonnegative length. Clip projection displays this
 window on the ruler and lanes, preserving typed data, receiver and duration
 when the marker moves.
+
+Sprite clips project to a contiguous frame lane. Select a cell to seek,
+trim to change its duration, drag across a neighbour to reorder, or duplicate
+it with its pivot and shapes. A clip fitted to the sequence follows its new
+duration. The host can assign `TimelineView#thumbnail` to return the cached
+texture region to show beside each cell number.

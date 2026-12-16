@@ -18,6 +18,20 @@ private def track_of(clip : A::PropertyClip, path : String) : A::PropertyTrack
 end
 
 describe TL::ClipProjection do
+  it "packs trimmed cells contiguously, retaining per-frame metadata and extending the fitted clip" do
+    sheet = A::SpriteSequence.grid("hero", 32, 16, 16, 16, 2.0)
+    sheet.frames[0] = A::SpriteFrame.new(0, 0.5, {0.25, 0.75})
+    clip = A::PropertyClip.new("walk", 1.0, sprite: sheet)
+    document = TL::ClipProjection.document(clip)
+    TL::ClipProjection.clip(document, clip).to_json.should eq(clip.to_json)
+    document.apply(TL::Edits.trim_end(document, "cell:0", 0.75))
+    result = TL::ClipProjection.clip(document, clip)
+    result.duration.should eq(1.25)
+    result.sprite_pose(0.7).try(&.pivot).should eq({0.25, 0.75})
+    result.sprite_pose(0.75).try(&.index).should eq(1)
+    clip.duration.should eq(1.0)
+  end
+
   it "retimes the full event window without losing its typed data or receiver" do
     cue = A::ClipEvent.new(0.25, "step", data: JSON.parse(%({"floor":"stone"})), duration: 0.5, receiver: "boots")
     clip = door_clip.with(events: [cue])
