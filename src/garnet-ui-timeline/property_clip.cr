@@ -55,6 +55,15 @@ module Garnet::UI::Timeline
     def self.contents(clip : Animation::PropertyClip, *, frame_rate : Float64 = 30.0) : Tuple(Ruler, Array(Track), Array(Item))
       tracks = [] of Track
       items = [] of Item
+      if sprite = clip.sprite
+        tracks << Track.new("sprite", "Sprite frames", "sprite")
+        time = 0.0
+        sprite.frames.each_with_index do |frame, index|
+          items << Item.new("cell:#{index}", :clip, "sprite", time, length: frame.duration,
+            label: "##{frame.column + 1}", data: JSON.parse(frame.to_json))
+          time += frame.duration
+        end
+      end
       clip.tracks.each do |track|
         if track.arity == 1
           tracks << Track.new(track_id(track.path), track.path, "property", curve: true, data: track_data(track.path, 0))
@@ -77,8 +86,9 @@ module Garnet::UI::Timeline
         end
       end
       clip.events.each_with_index do |event, index|
-        data = {"type" => JSON::Any.new("event"), "payload" => JSON::Any.new(event.payload)}
-        items << Item.new("event:#{index}", :marker, nil, event.time, label: event.name, data: JSON::Any.new(data))
+        data = event.to_json_any.as_h
+        data["type"] = JSON::Any.new("event")
+        items << Item.new("event:#{index}", :marker, nil, event.time, length: event.duration, label: event.name, data: JSON::Any.new(data))
       end
       clip.markers.each do |marker|
         items << Item.new("marker:#{marker.name}", :marker, nil, marker.time, label: marker.name,
@@ -139,12 +149,31 @@ module Garnet::UI::Timeline
         next unless item.kind.marker?
         case field(item.data, "type").try(&.as_s?)
         when "event"
-          events << Animation::ClipEvent.new(item.time, item.label, field(item.data, "payload").try(&.as_s?))
+          events << Animation::ClipEvent.new(item.time, item.label, field(item.data, "payload").try(&.as_s?),
+            field(item.data, "data"), item.length, field(item.data, "receiver").try(&.as_s?))
         when "marker"
           markers << Animation::ClipMarker.new(item.time, item.label)
         end
       end
-      base.with(tracks: tracks, events: events, markers: markers)
+      result = base.with(tracks: tracks, events: events, markers: markers)
+      base.sprite.try { |sprite| read_sprite(document, result, sprite) } || result
+    end
+
+    # A sheet has one contiguous sequence. Trim changes the cell's hold time,
+    # moving changes its order and duplicating carries its shapes and pivot.
+    private def self.read_sprite(document, clip, sprite)
+      frames = document.items_on("sprite").map do |item|
+        raise ArgumentError.new("Expected a sprite cell") unless item.kind.clip?
+        Animation::SpriteFrame.from_json(item.data.to_json).copy_with(duration: item.length)
+      end
+      return clip if frames == sprite.frames
+      return clip.with(sprite: nil) if frames.empty?
+      edited = Animation::SpriteSequence.new(sprite.texture, sprite.columns, sprite.rows, frames, sprite.directions)
+      fitted = (clip.duration - sprite.duration).abs < Animation::PropertyClip::TIME_EPSILON
+      duration = fitted ? edited.duration : {edited.duration, clip.duration}.max
+      clip.with(sprite: edited, duration: duration)
+    rescue JSON::ParseException
+      raise ArgumentError.new("Only sprite frames can be placed on the sprite track")
     end
 
     private def self.read_held_track(document : Document, track : Animation::PropertyTrack) : Animation::PropertyTrack?

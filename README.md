@@ -143,3 +143,21 @@ Pass `cue_lanes: true` to TimelineView to show separate time, event and
 marker rows. Cues at the same time remain independently selectable and the
 time row stays available for scrubbing. ClipProjection preserves held JSON
 values when retiming keys and pasting them on a held track.
+
+### Comparing curves and timing events
+
+Set `CurveEditor#normalized = true` to fit each channel into a common 0–1
+display range. Key and tangent drags convert back to authored units. Use
+`capture_ghost` to freeze the visible curves for comparison, and
+`clear_ghost` to discard the overlay when changing documents. Neither action
+edits the document. Frame all to recalculate the ranges after a large edit.
+
+Event markers can have a nonnegative length. Clip projection displays this
+window on the ruler and lanes, preserving typed data, receiver and duration
+when the marker moves.
+
+Sprite clips project to a contiguous frame lane. Select a cell to seek,
+trim to change its duration, drag across a neighbour to reorder, or duplicate
+it with its pivot and shapes. A clip fitted to the sequence follows its new
+duration. The host can assign `TimelineView#thumbnail` to return the cached
+texture region to show beside each cell number.

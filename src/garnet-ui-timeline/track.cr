@@ -92,7 +92,7 @@ module Garnet::UI::Timeline
     loop : Bool = false,
     label : String = "",
     data : JSON::Any = JSON::Any.new(nil) do
-    # Where the item ends (its time for keys and markers).
+    # Where the item ends (its time for keys and point markers).
     def end_time : Float64
       time + length
     end
@@ -117,7 +117,7 @@ module Garnet::UI::Timeline
         "track" => JSON::Any.new(track),
         "time"  => JSON::Any.new(time),
       }
-      fields["length"] = JSON::Any.new(length) if full || kind.span?
+      fields["length"] = JSON::Any.new(length) if full || kind.span? || length > 0
       if full || kind.key?
         fields["value"] = JSON::Any.new(value)
         fields["interpolation"] = JSON::Any.new(interpolation.to_s.underscore)
@@ -161,7 +161,7 @@ module Garnet::UI::Timeline
       fail = ->(field : String, message : String) { raise Error.new("invalid_value", message, "#{path}/#{field}") }
       fail.call("time", "Item time must be nonnegative") unless time >= 0
       fail.call("length", "Item length must be nonnegative") unless length >= 0
-      fail.call("length", "#{kind} items have no length") if !kind.span? && length != 0
+      fail.call("length", "#{kind} items have no length") if kind.key? && length != 0
       fail.call("length", "#{kind} items need a positive length") if kind.span? && length <= 0
       fail.call("track", "#{kind} items need a track") if track.nil? && (kind.key? || kind.clip?)
       fail.call("offset", "Clip offset must be nonnegative") unless offset >= 0
