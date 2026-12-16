@@ -259,3 +259,18 @@ describe TL::TimelineView do
     view.cue_at(100.0, 8.0).should be_nil
   end
 end
+
+describe TL::TimelineView do
+  it "seeks to a sprite exposure on the expanded frame strip" do
+    sprite = Garnet::Animation::SpriteSequence.grid("hero", 32, 16, 16, 16, 2.0)
+    clip = Garnet::Animation::PropertyClip.new("run", 1.0, sprite: sprite)
+    harness = Harness.new(TL::ClipProjection.document(clip))
+    harness.view.row_height = 72.0
+    harness.driver.refresh
+    harness.click(harness.item("cell:1"))
+    harness.view.playhead.time.should eq(0.5)
+    harness.view.selection.includes?("cell:1").should be_true
+  ensure
+    harness.try &.close
+  end
+end

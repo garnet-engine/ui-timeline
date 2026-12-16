@@ -69,6 +69,14 @@ module Garnet::UI::Timeline
     getter scroll_y : Float64 = 0.0
     getter active_row : Int32 = 0
     getter row_height : Float64
+
+    def row_height=(height : Float64)
+      raise ArgumentError.new("Invalid row height") unless height.finite? && height >= 16
+      return if @row_height == height
+      @row_height = height
+      @synced = nil
+    end
+
     getter header_width : Float64
     # Hosts can supply thumbnails from their existing texture cache.
     property thumbnail : Proc(Item, Graphics::TextureRegion?)?
@@ -644,6 +652,20 @@ module Garnet::UI::Timeline
       Chrome.fill_rect(canvas, x - 0.75, 0, 1.5, height, palette.playhead)
     end
 
+    private def thumbnail_for(item, width)
+      @thumbnail.try(&.call(item)) if item.kind.clip? && width > 42
+    end
+
+    private def paint_thumbnail(canvas, region, x, y, width, alpha)
+      canvas.fill(Chrome.rect(x + 1, y + 3, width - 2, row_height - 7), Chrome.dim(palette.clip, alpha * 0.22_f32))
+      scale = {(width - 23) / region.width, (row_height - 10) / region.height}.min
+      w, h = region.width * scale, region.height * scale
+      canvas.save do
+        canvas.translate(x + (width - w + 16) / 2, y + (row_height - h) / 2)
+        canvas.draw_image(region, w, h)
+      end
+    end
+
     private def paint_item(canvas : Graphics::Recorder, item : Item, y : Float64, active : Bool) : Nil
       selected = selection.includes?(item.id)
       alpha = active ? 1_f32 : 0.45_f32
@@ -658,7 +680,11 @@ module Garnet::UI::Timeline
       in .clip?, .region?
         w = item.length * axis.pixels_per_second
         fill = item.kind.clip? ? palette.clip : palette.region
-        canvas.fill(Chrome.rect(x, y + 3, w, row_height - 7), Chrome.dim(fill, alpha))
+        if region = thumbnail_for(item, w)
+          paint_thumbnail(canvas, region, x, y, w, alpha)
+        else
+          canvas.fill(Chrome.rect(x, y + 3, w, row_height - 7), Chrome.dim(fill, alpha))
+        end
         if item.kind.clip? && item.loop && item.source_length > 0
           boundary = item.time - item.offset + item.source_length
           while boundary < item.end_time
@@ -670,13 +696,6 @@ module Garnet::UI::Timeline
         if selected
           canvas.stroke(Vector::Path.build { |path| path.rect(x.to_f32, (y + 3).to_f32, w.to_f32, (row_height - 7).to_f32) },
             palette.selected, Vector::Stroke.new(width: 1.5))
-        end
-        if item.kind.clip? && w > 42 && (region = @thumbnail.try(&.call(item)))
-          size = row_height - 9
-          canvas.save do
-            canvas.translate(x + w - size - 2, y + 4)
-            canvas.draw_image(region, size, size)
-          end
         end
         if !item.label.empty? && w > 24
           canvas.save do
