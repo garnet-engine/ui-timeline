@@ -54,7 +54,7 @@ module Garnet::UI::Timeline
         end
         nil
       end
-      document.items.each do |item|
+      document.each_snap_candidate(time - reach, time + reach) do |item|
         next if skip.includes?(item.id)
         if item.kind.marker? || item.kind.region?
           next unless markers?

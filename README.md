@@ -170,3 +170,14 @@ Pass an empty search string and nil focus to clear the filters. The visible
 rows drive painting and hit testing. Key traversal uses an indexed time
 interval. A 500-track, 50,000-key regression checks that a narrow interval
 only visits the expected keys. This checks work bounds, not frame rate.
+
+For cross-clip comparison, pass a second timeline document to
+`CurveEditor#capture_ghost(source)`. Only matching curve tracks are copied.
+The snapshot stays independent of subsequent edits to either document.
+Call `clear_ghost` to hide it.
+
+Run the specs with `GARNET_ANIMATION_BENCH=1` to measure 100 playhead
+updates on a 500-track, 50,000-key timeline. The report covers UI layout and
+drawing command recording, excluding GPU submission. Compare builds under
+similar machine load. Drag previews visit visible lanes and changed items,
+and snapping considers nearby starts plus the tails of earlier spans.

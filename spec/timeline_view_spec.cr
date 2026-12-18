@@ -289,6 +289,21 @@ describe TL::TimelineView do
     view.document.revision.should eq(0)
   end
 
+  it "includes earlier spans ending in the snap window and drops stale ends on undo" do
+    doc = scene_document
+    hits = [] of String
+    doc.each_snap_candidate(1.99, 2.01) { |item| hits << item.id }
+    hits.should eq(["c1"])
+    doc.apply([TL::Operation::SetItem.new("c1", {"time" => JSON::Any.new(8.0)})] of TL::Operation)
+    hits.clear
+    doc.each_snap_candidate(8.99, 9.01) { |item| hits << item.id }
+    hits.should eq(["c1"])
+    doc.undo.should be_true
+    hits.clear
+    doc.each_snap_candidate(8.99, 9.01) { |item| hits << item.id }
+    hits.should be_empty
+  end
+
   it "indexes a large clip and restricts key traversal to the visible interval" do
     tracks = Array.new(500) { |i| TL::Track.new(i.to_s, "Track #{i}", curve: true) }
     items = tracks.flat_map { |track| Array.new(100) { |num| TL::Item.new("#{track.id}:#{num}", :key, track.id, num.to_f64, value: 0.0) } }
@@ -298,5 +313,17 @@ describe TL::TimelineView do
     ids.should eq(%w[499:11 499:12])
     doc.items_on("499").clear
     doc.items_on("499").size.should eq(100)
+    if ENV["GARNET_ANIMATION_BENCH"]?
+      harness = Harness.new(doc)
+      times = Array.new(100) do |i|
+        start = Time.instant
+        harness.view.playhead.time = i / 15
+        harness.driver.refresh
+        (Time.instant - start).total_milliseconds
+      end.sort!
+      puts({tracks: tracks.size, keys: items.size, refresh_p50_ms: times[49], refresh_p95_ms: times[94]}.to_json)
+      harness.view.playhead.time.should eq(99 / 15)
+      harness.driver.close
+    end
   end
 end
