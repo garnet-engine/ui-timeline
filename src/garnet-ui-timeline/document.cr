@@ -29,6 +29,20 @@ module Garnet::UI::Timeline
     @rows_revision : UInt64 = UInt64::MAX
     @counter = 0
     @index : Hash(String, Int32)? = nil
+    @track_index : Hash(String, Track)?
+    @lanes : Hash(String?, Array(Item))?
+    @keys_only = {} of String => Bool
+
+    def keys_only?(id : String) : Bool
+      @keys_only.fetch(id) { @keys_only[id] = lane(id).all?(&.kind.key?) }
+    end
+
+    private def invalidate_indexes
+      @index = nil
+      @track_index = nil
+      @lanes = nil
+      @keys_only.clear
+    end
 
     def initialize(@ruler : Ruler = Ruler.new, tracks : Enumerable(Track) = [] of Track, items : Enumerable(Item) = [] of Item)
       @tracks = tracks.to_a
@@ -62,7 +76,7 @@ module Garnet::UI::Timeline
     end
 
     def track?(id : String) : Track?
-      @tracks.find { |track| track.id == id }
+      (@track_index ||= @tracks.to_h { |track| {track.id, track} })[id]?
     end
 
     def item(id : String) : Item
@@ -76,7 +90,24 @@ module Garnet::UI::Timeline
 
     # The items on *track* (`nil` for the ruler), ordered by time.
     def items_on(track : String?) : Array(Item)
-      @items.select { |item| item.track == track }.sort_by! { |item| {item.time, item.id} }
+      lane(track).dup
+    end
+
+    private def lane(track : String?) : Array(Item)
+      (@lanes ||= @items.group_by(&.track))[track]? || [] of Item
+    end
+
+    def each_on(track : String?, & : Item ->)
+      lane(track).each { |item| yield item }
+    end
+
+    def each_key_between(track : String, from : Float64, to : Float64, & : Item ->)
+      keys = lane(track)
+      index = keys.bsearch_index { |key| key.time >= from } || return
+      while (item = keys[index]?) && item.time <= to
+        yield item
+        index += 1
+      end
     end
 
     # The tracks directly under *parent* (`nil` for top level), in order.
@@ -90,9 +121,10 @@ module Garnet::UI::Timeline
       cached = @rows
       return cached if cached && @rows_revision == revision
       result = [] of Row
+      groups = @tracks.group_by(&.parent)
       walk = uninitialized Proc(String?, Int32, Nil)
       walk = ->(parent : String?, depth : Int32) do
-        children(parent).each do |track|
+        groups[parent]?.try &.each do |track|
           result << Row.new(track, depth)
           walk.call(track.id, depth + 1) if track.group && !track.collapsed
         end
@@ -216,7 +248,7 @@ module Garnet::UI::Timeline
         validate
       rescue error
         @ruler, @tracks, @items = saved
-        @index = nil
+        invalidate_indexes
         raise error
       end
       @undo.clear
@@ -258,7 +290,7 @@ module Garnet::UI::Timeline
     # depend on the order edits happened in.
     private def canonicalize : Nil
       @items.sort_by! { |item| {item.time, item.id} }
-      @index = nil
+      invalidate_indexes
     end
 
     private def lineage(id : String) : Array(Track)
@@ -280,13 +312,13 @@ module Garnet::UI::Timeline
       begin
         ops.each do |op|
           inverse.concat(run(op).reverse)
-          @index = nil
+          invalidate_indexes
         end
         canonicalize
         validate
       rescue error
         @ruler, @tracks, @items = saved
-        @index = nil
+        invalidate_indexes
         raise error
       end
       @revision += 1

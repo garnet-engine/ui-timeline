@@ -177,11 +177,67 @@ module Garnet::UI::Timeline
     # active row or toggles changed since the last call. The widget calls it
     # before each layout and after its own input. Returns whether anything
     # was rebuilt.
+    getter filter = ""
+    @pinned = Set(String).new
+    @focus : Set(String)?
+    @shown : Array(Row)?
+    @row_numbers = {} of String => Int32
+    @layout_revision = UInt64::MAX
+
+    def organize(*, query : String = @filter, focus : Set(String)? = @focus, pinned : Set(String) = @pinned) : Nil
+      @filter = query.strip.downcase
+      @focus = focus.try(&.dup)
+      @pinned = pinned.dup
+      @scroll_y = 0.0
+      @shown = nil
+      @synced = nil
+      @drag = nil
+      sync
+      selection.set(selection.ids.select { |id| document.item?(id).try { |item| visible_item?(item) } })
+    end
+
+    def focus_selection : Nil
+      organize(focus: selection.ids.compact_map { |id| document.item?(id).try(&.track) }.to_set)
+    end
+
+    def shown_rows : Array(Row)
+      cached = @shown
+      return cached if cached && @layout_revision == document.revision
+      all = document.rows
+      visible = Set(String).new
+      ancestors = [] of Track
+      all.each do |row|
+        while ancestors.size > row.depth
+          ancestors.pop
+        end
+        ancestors << row.track
+        next unless ancestors.any? { |track| matches?(track) }
+        ancestors.each { |track| visible << track.id }
+      end
+      rows = all.select { |row| visible.includes?(row.track.id) }
+      first, rest = rows.partition { |row| @pinned.includes?(row.track.id) }
+      result = first + rest
+      @row_numbers = result.each_with_index.to_h { |row, i| {row.track.id, i} }
+      @layout_revision = document.revision
+      @shown = result
+    end
+
+    private def visible_item?(item)
+      track = item.track
+      track ? @row_numbers.has_key?(track) : true
+    end
+
+    private def matches?(track)
+      return true if @pinned.includes?(track.id)
+      return false if (focus = @focus) && !focus.includes?(track.id)
+      @filter.empty? || track.name.downcase.includes?(@filter) || track.id.downcase.includes?(@filter)
+    end
+
     def sync : Bool
       key = {document.revision, scroll_y, @lanes_height.round.to_i, active_row, snap.enabled?, ripple?}
       return false if key == @synced
       selection.prune(document) if @synced.try(&.[0]) != document.revision
-      @active_row = active_row.clamp(0, {document.rows.size - 1, 0}.max)
+      @active_row = active_row.clamp(0, {shown_rows.size - 1, 0}.max)
       @toolbar_buttons["timeline-snap"]?.try { |btn| Chrome.toggle(btn, snap.enabled?, palette) }
       @toolbar_buttons["timeline-ripple"]?.try { |btn| Chrome.toggle(btn, ripple?, palette) }
       rebuild_headers
@@ -199,7 +255,9 @@ module Garnet::UI::Timeline
     # around their time.
     def item_bounds(id : String) : Tuple(Float64, Float64, Float64, Float64)?
       item = display(document.item?(id) || return)
-      row = document.rows.index { |entry| entry.track.id == item.track } || return
+      shown_rows
+      track = item.track || return
+      row = @row_numbers[track]? || return
       y = row * row_height - scroll_y
       if item.kind.span?
         {axis.x(item.time), y, item.length * axis.pixels_per_second, row_height}
@@ -232,7 +290,7 @@ module Garnet::UI::Timeline
     end
 
     def handle_tab(reverse : Bool) : Bool
-      track = document.rows[active_row]?.try(&.track) || return false
+      track = shown_rows[active_row]?.try(&.track) || return false
       items = document.items_on(track.id)
       return false if items.empty?
       current = selection.ids.compact_map { |id| items.index { |item| item.id == id } }
@@ -257,7 +315,8 @@ module Garnet::UI::Timeline
     private def command_key(stroke : KeyStroke) : Bool
       case stroke.key
       when .a?
-        selection.set(document.items.reject { |item| document.locked?(item.track) }.map(&.id))
+        shown_rows
+        selection.set(document.items.select { |item| visible_item?(item) && !document.locked?(item.track) }.map(&.id))
       when .d?
         ops, created = Edits.duplicate(document, selection.ids)
         selection.set(created) if commit(ops)
@@ -272,7 +331,7 @@ module Garnet::UI::Timeline
       case stroke.key
       when .left?, .right? then step_key(stroke)
       when .up?, .down?
-        @active_row = (active_row + (stroke.key.up? ? -1 : 1)).clamp(0, {document.rows.size - 1, 0}.max)
+        @active_row = (active_row + (stroke.key.up? ? -1 : 1)).clamp(0, {shown_rows.size - 1, 0}.max)
       when .home?                then playhead.time = 0.0
       when .end?                 then playhead.time = {document.end_time, document.ruler.duration}.max
       when .backspace?, .delete? then commit(Edits.remove(document, selection.ids, ripple: ripple?))
@@ -305,8 +364,8 @@ module Garnet::UI::Timeline
     end
 
     private def visible_rows : Range(Int32, Int32)
-      first = (scroll_y / row_height).floor.to_i.clamp(0, document.rows.size)
-      last = ((scroll_y + @lanes_height) / row_height).ceil.to_i.clamp(0, document.rows.size)
+      first = (scroll_y / row_height).floor.to_i.clamp(0, shown_rows.size)
+      last = ((scroll_y + @lanes_height) / row_height).ceil.to_i.clamp(0, shown_rows.size)
       first...last
     end
 
@@ -315,7 +374,7 @@ module Garnet::UI::Timeline
         child.kill!
         @rows_panel.delete(child)
       end
-      rows = document.rows
+      rows = shown_rows
       visible_rows.each do |index|
         row = rows[index]
         track = row.track
@@ -355,7 +414,7 @@ module Garnet::UI::Timeline
         return {dx, dy}
       end
       axis.scroll(dx.to_f64)
-      limit = {document.rows.size * row_height - @lanes_height, 0.0}.max
+      limit = {shown_rows.size * row_height - @lanes_height, 0.0}.max
       before = scroll_y
       @scroll_y = (scroll_y + dy).clamp(0.0, limit)
       sync
@@ -419,7 +478,7 @@ module Garnet::UI::Timeline
         @pointer_x = x
         kind, item = hit(x, y)
         if item
-          @active_row = document.rows.index { |row| row.track.id == item.track } || active_row
+          @active_row = shown_rows.index { |row| row.track.id == item.track } || active_row
           playhead.time = item.time if item.track && document.track?(item.track.to_s).try(&.kind.==("sprite"))
           if extend_selection?
             selection.toggle(item.id)
@@ -428,7 +487,7 @@ module Garnet::UI::Timeline
           end
           @drag = Drag.new(kind, item.id, {x, y}) if selection.includes?(item.id)
         else
-          @active_row = ((y + scroll_y) / row_height).floor.to_i.clamp(0, {document.rows.size - 1, 0}.max)
+          @active_row = ((y + scroll_y) / row_height).floor.to_i.clamp(0, {shown_rows.size - 1, 0}.max)
           @drag = Drag.new(DragKind::Box, nil, {x, y})
         end
       end
@@ -458,7 +517,7 @@ module Garnet::UI::Timeline
 
     # The item and grab under a lanes-local point, topmost first.
     private def hit(x : Float64, y : Float64) : Tuple(DragKind, Item?)
-      row = document.rows[((y + scroll_y) / row_height).floor.to_i]? if y + scroll_y >= 0
+      row = shown_rows[((y + scroll_y) / row_height).floor.to_i]? if y + scroll_y >= 0
       return {DragKind::Box, nil} if row.nil? || document.locked?(row.track.id)
       document.items_on(row.track.id).reverse_each do |item|
         left = axis.x(item.time)
@@ -599,7 +658,7 @@ module Garnet::UI::Timeline
       @lanes_width = width.to_f64
       @lanes_height = height.to_f64
       Chrome.fill_rect(canvas, 0, 0, width, height, palette.background)
-      rows = document.rows
+      rows = shown_rows
       visible_rows.each do |index|
         track = rows[index].track
         y = index * row_height - scroll_y
@@ -634,15 +693,7 @@ module Garnet::UI::Timeline
         end
       end
       Chrome.draw_quads(canvas, marker_lines, Chrome.dim(palette.marker))
-      row_index = rows.each_with_index.to_h { |row, index| {row.track.id, index} }
-      items = document.items.compact_map { |item| item.track ? display(item) : nil }
-      @drag.try { |drag| items.concat(drag.added) }
-      items.each do |item|
-        track = item.track || next
-        index = row_index[track]? || next
-        next unless visible_rows.includes?(index)
-        paint_item(canvas, item, index * row_height - scroll_y, document.active?(track))
-      end
+      paint_visible_items(canvas, width, rows)
       if (drag = @drag) && drag.kind.box? && drag.moved?
         x0, y0 = drag.origin
         x1, y1 = drag.current
@@ -650,6 +701,30 @@ module Garnet::UI::Timeline
       end
       x = axis.x(playhead.time)
       Chrome.fill_rect(canvas, x - 0.75, 0, 1.5, height, palette.playhead)
+    end
+
+    private def paint_visible_items(canvas, width, rows)
+      if drag = @drag
+        items = document.items.compact_map { |item| item.track ? display(item) : nil }
+        items.concat(drag.added).each do |item|
+          track = item.track || next
+          index = @row_numbers[track]? || next
+          paint_item(canvas, item, index * row_height - scroll_y, document.active?(track)) if visible_rows.includes?(index)
+        end
+        return
+      end
+      visible_rows.each do |index|
+        track = rows[index].track
+        y = index * row_height - scroll_y
+        active = document.active?(track.id)
+        if track.curve && document.keys_only?(track.id)
+          document.each_key_between(track.id, axis.time(-GRAB), axis.time(width.to_f64 + GRAB)) do |item|
+            paint_item(canvas, item, y, active)
+          end
+        else
+          document.each_on(track.id) { |item| paint_item(canvas, item, y, active) }
+        end
+      end
     end
 
     private def thumbnail_for(item, width)

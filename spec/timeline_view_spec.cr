@@ -274,3 +274,29 @@ describe TL::TimelineView do
     harness.try &.close
   end
 end
+
+describe TL::TimelineView do
+  it "filters and pins without changing authored tracks and keeps hit testing aligned" do
+    view = Harness.new.view
+    view.organize(query: "animation", pinned: Set{"audio"})
+    view.shown_rows.map(&.track.id).should eq(%w[audio hero anim])
+    view.item_bounds("k1").should be_nil
+    view.item_bounds("c2").try(&.[1]).should eq(0.0)
+    view.selection.set(["k1"])
+    view.organize(query: "", pinned: Set(String).new)
+    view.focus_selection
+    view.shown_rows.map(&.track.id).should eq(%w[hero x])
+    view.document.revision.should eq(0)
+  end
+
+  it "indexes a large clip and restricts key traversal to the visible interval" do
+    tracks = Array.new(500) { |i| TL::Track.new(i.to_s, "Track #{i}", curve: true) }
+    items = tracks.flat_map { |track| Array.new(100) { |num| TL::Item.new("#{track.id}:#{num}", :key, track.id, num.to_f64, value: 0.0) } }
+    doc = TL::Document.new(TL::Ruler.new(duration: 100.0), tracks, items)
+    ids = [] of String
+    doc.each_key_between("499", 10.5, 12.0) { |key| ids << key.id }
+    ids.should eq(%w[499:11 499:12])
+    doc.items_on("499").clear
+    doc.items_on("499").size.should eq(100)
+  end
+end
