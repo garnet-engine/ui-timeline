@@ -176,6 +176,10 @@ describe TL::CurveEditor do
     document.apply([TL::Operation::SetItem.new("b", {"value" => JSON::Any.new(250.0)})] of TL::Operation)
     revision = document.revision
     editor.normalized = true
+    editor.capture_ghost(TL::Document.new(TL::Ruler.new, [TL::Track.new("size", "Group")]))
+    editor.ghost?.should be_false
+    editor.capture_ghost(curve_document)
+    editor.ghost?.should be_true
     editor.capture_ghost
     editor.ghost?.should be_true
     harness.driver.refresh

@@ -170,3 +170,8 @@ Pass an empty search string and nil focus to clear the filters. The visible
 rows drive painting and hit testing. Key traversal uses an indexed time
 interval. A 500-track, 50,000-key regression checks that a narrow interval
 only visits the expected keys. This checks work bounds, not frame rate.
+
+For cross-clip comparison, pass a second timeline document to
+`CurveEditor#capture_ghost(source)`. Only matching curve tracks are copied.
+The snapshot stays independent of subsequent edits to either document.
+Call `clear_ghost` to hide it.

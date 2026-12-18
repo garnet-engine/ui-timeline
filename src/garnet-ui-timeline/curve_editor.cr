@@ -76,9 +76,12 @@ module Garnet::UI::Timeline
       !@ghosts.empty?
     end
 
-    def capture_ghost : Nil
+    def capture_ghost(source : Document = document) : Nil
       @ghosts.clear
-      tracks.each { |id| @ghosts[id] = Animation::Curve.new(document.curve(id).keys.dup) }
+      tracks.each do |id|
+        next unless source.track?(id).try(&.curve)
+        @ghosts[id] = Animation::Curve.new(source.curve(id).keys.dup)
+      end
       @plot_cache_key = nil
     end
 
