@@ -161,3 +161,12 @@ trim to change its duration, drag across a neighbour to reorder, or duplicate
 it with its pivot and shapes. A clip fitted to the sequence follows its new
 duration. The host can assign `TimelineView#thumbnail` to return the cached
 texture region to show beside each cell number.
+
+### Large timelines
+
+Use `TimelineView#organize(query: ..., focus: ..., pinned: ...)` to narrow
+the view without editing the document. Use track IDs for focus and pins.
+Pass an empty search string and nil focus to clear the filters. The visible
+rows drive painting and hit testing. Key traversal uses an indexed time
+interval. A 500-track, 50,000-key regression checks that a narrow interval
+only visits the expected keys. This checks work bounds, not frame rate.
