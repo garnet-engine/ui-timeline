@@ -704,27 +704,36 @@ module Garnet::UI::Timeline
     end
 
     private def paint_visible_items(canvas, width, rows)
-      if drag = @drag
-        items = document.items.compact_map { |item| item.track ? display(item) : nil }
-        items.concat(drag.added).each do |item|
-          track = item.track || next
-          index = @row_numbers[track]? || next
-          paint_item(canvas, item, index * row_height - scroll_y, document.active?(track)) if visible_rows.includes?(index)
-        end
-        return
-      end
+      drag = @drag
+      batches = {} of Garnet::Color => Array(Tuple(Float32, Float32, Float32, Float32))
       visible_rows.each do |index|
         track = rows[index].track
         y = index * row_height - scroll_y
         active = document.active?(track.id)
         if track.curve && document.keys_only?(track.id)
           document.each_key_between(track.id, axis.time(-GRAB), axis.time(width.to_f64 + GRAB)) do |item|
-            paint_item(canvas, item, y, active)
+            next if drag.try(&.changed.has_key?(item.id))
+            color = Chrome.dim(selection.includes?(item.id) ? palette.selected : palette.item, active ? 1_f32 : 0.45_f32)
+            quads = batches[color] ||= [] of Tuple(Float32, Float32, Float32, Float32)
+            quads << {(axis.x(item.time) - 5).to_f32, (y + row_height / 2 - 5).to_f32, 10_f32, 10_f32}
           end
         else
-          document.each_on(track.id) { |item| paint_item(canvas, item, y, active) }
+          document.each_on(track.id) do |item|
+            paint_item(canvas, item, y, active) unless drag.try(&.changed.has_key?(item.id))
+          end
         end
       end
+      batches.each { |color, quads| Chrome.draw_quads(canvas, quads, color, diamonds: true) }
+      return unless drag
+      drag.changed.each_value { |item| paint_drag_item(canvas, item) }
+      drag.added.each { |item| paint_drag_item(canvas, item) }
+    end
+
+    private def paint_drag_item(canvas, item)
+      track = item.track || return
+      index = @row_numbers[track]? || return
+      return unless visible_rows.includes?(index)
+      paint_item(canvas, item, index * row_height - scroll_y, document.active?(track))
     end
 
     private def thumbnail_for(item, width)

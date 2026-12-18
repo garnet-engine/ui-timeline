@@ -147,7 +147,7 @@ module Garnet::UI::Timeline
 
     # Batches many axis-aligned `{x, y, width, height}` rectangles of one color into a single mesh draw call.
     def self.draw_quads(canvas : Graphics::Recorder, quads : Array(Tuple(Float32, Float32, Float32, Float32)),
-                        color : Garnet::Color) : Nil
+                        color : Garnet::Color, *, diamonds : Bool = false) : Nil
       return if quads.empty?
       positions = Array(Float32).new(quads.size * 8)
       indices = Array(UInt32).new(quads.size * 6)
@@ -155,7 +155,12 @@ module Garnet::UI::Timeline
       quads.each do |(x, y, w, h)|
         next if w <= 0_f32 || h <= 0_f32
         x1, y1 = x + w, y + h
-        positions.push(x, y, x1, y, x1, y1, x, y1)
+        if diamonds
+          center_x, center_y = x + w / 2, y + h / 2
+          positions.push(center_x, y, x1, center_y, center_x, y1, x, center_y)
+        else
+          positions.push(x, y, x1, y, x1, y1, x, y1)
+        end
         indices.push(base, base + 1, base + 2, base, base + 2, base + 3)
         base += 4
       end

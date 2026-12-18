@@ -31,6 +31,7 @@ module Garnet::UI::Timeline
     @index : Hash(String, Int32)? = nil
     @track_index : Hash(String, Track)?
     @lanes : Hash(String?, Array(Item))?
+    @spans : Array(Item)?
     @keys_only = {} of String => Bool
 
     def keys_only?(id : String) : Bool
@@ -41,6 +42,7 @@ module Garnet::UI::Timeline
       @index = nil
       @track_index = nil
       @lanes = nil
+      @spans = nil
       @keys_only.clear
     end
 
@@ -99,6 +101,21 @@ module Garnet::UI::Timeline
 
     def each_on(track : String?, & : Item ->)
       lane(track).each { |item| yield item }
+    end
+
+    # Starts are already ordered. Earlier clips and region tails can reach
+    # into the window, so visit them first to preserve snap tie-breaking.
+    def each_snap_candidate(from : Float64, to : Float64, & : Item ->)
+      spans = @spans ||= @items.select { |item| item.length > 0 }
+      spans.each do |span|
+        break if span.time >= from
+        yield span if span.end_time.in?(from..to)
+      end
+      index = @items.bsearch_index { |item| item.time >= from } || return
+      while (item = @items[index]?) && item.time <= to
+        yield item
+        index += 1
+      end
     end
 
     def each_key_between(track : String, from : Float64, to : Float64, & : Item ->)
