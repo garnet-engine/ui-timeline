@@ -168,7 +168,7 @@ module Garnet::UI::Timeline
       end
       return clip if frames == sprite.frames
       return clip.with(sprite: nil) if frames.empty?
-      edited = Animation::SpriteSequence.new(sprite.texture, sprite.columns, sprite.rows, frames, sprite.directions)
+      edited = Animation::SpriteSequence.new(sprite.texture, sprite.columns, sprite.rows, frames, sprite.directions.dup, sprite.attachments.dup)
       fitted = (clip.duration - sprite.duration).abs < Animation::PropertyClip::TIME_EPSILON
       duration = fitted ? edited.duration : {edited.duration, clip.duration}.max
       clip.with(sprite: edited, duration: duration)
@@ -192,6 +192,12 @@ module Garnet::UI::Timeline
         id = track_id(track.path, component, arity)
         document.track?(id) ? document.items_on(id).select(&.kind.key?) : [] of Item
       end
+      # Keep unrelated tracks by identity. The editor can then skip
+      # serializing both copies of every unchanged key to produce a diff.
+      return track if keyed.all? { |items| items.size == track.keyframes.size && items.all? { |item| projected[item.id]? == item } }
+      # A pasted key can share its origin with the original. Preserve
+      # document order within each bucket and prefer a key that stayed put.
+      origins = keyed.map { |items| items.group_by { |item| origin(item) } }
       claimed = Set(String).new
       # Keyframes that stayed put go in first, so a moved or added one that
       # lands on the same time replaces them.
@@ -199,8 +205,8 @@ module Garnet::UI::Timeline
       changed = {} of Int64 => Animation::PropertyKeyframe
       track.keyframes.each do |frame|
         parts = Array(Item).new(arity)
-        keyed.each do |items|
-          candidates = items.select { |item| origin(item) == frame.time && !claimed.includes?(item.id) }
+        origins.each do |index|
+          candidates = index[frame.time]? || break
           part = candidates.find { |item| (item.time - frame.time).abs < EPSILON } || candidates.first?
           break unless part
           parts << part

@@ -21,12 +21,15 @@ describe TL::ClipProjection do
   it "packs trimmed cells contiguously, retaining per-frame metadata and extending the fitted clip" do
     sheet = A::SpriteSequence.grid("hero", 32, 16, 16, 16, 2.0)
     sheet.frames[0] = A::SpriteFrame.new(0, 0.5, {0.25, 0.75})
+    sheet.frames.first.anchors["hand"] = {0.25, 0.25}
+    sheet.attachments["rope"] = "hand"
     clip = A::PropertyClip.new("walk", 1.0, sprite: sheet)
     document = TL::ClipProjection.document(clip)
     TL::ClipProjection.clip(document, clip).to_json.should eq(clip.to_json)
     document.apply(TL::Edits.trim_end(document, "cell:0", 0.75))
     result = TL::ClipProjection.clip(document, clip)
     result.duration.should eq(1.25)
+    result.sprite_pose(0.7).try(&.attachment("rope", 2.0, 2.0)).should eq({0.0, 1.0})
     result.sprite_pose(0.7).try(&.pivot).should eq({0.25, 0.75})
     result.sprite_pose(0.75).try(&.index).should eq(1)
     clip.duration.should eq(1.0)
@@ -62,6 +65,7 @@ describe TL::ClipProjection do
     moved = TL::Edits.move(document, [TL::ClipProjection.key_id("door.position", 0, 1.0)], 0.25)
     document.apply(moved)
     result = TL::ClipProjection.clip(document, clip)
+    track_of(result, "door.alpha").same?(track_of(clip, "door.alpha")).should be_true
     frames = track_of(result, "door.position").keyframes
     frames.map(&.time).should eq([0.0, 1.25, 2.0])
     frames[1].values.should eq([1.0, 2.0])
