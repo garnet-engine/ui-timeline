@@ -313,8 +313,12 @@ describe TL::TimelineView do
     ids.should eq(%w[499:11 499:12])
     doc.items_on("499").clear
     doc.items_on("499").size.should eq(100)
+    harness = Harness.new(doc)
+    harness.view.select_box(101.0, 2.0, 99.0, 1.0)
+    harness.view.selection.ids.should eq(["0:1"])
+    harness.view.select_box(-80.0, -10.0, 500.0, -1.0)
+    harness.view.selection.empty?.should be_true
     if ENV["GARNET_ANIMATION_BENCH"]?
-      harness = Harness.new(doc)
       times = Array.new(100) do |i|
         start = Time.instant
         harness.view.playhead.time = i / 15
@@ -323,7 +327,21 @@ describe TL::TimelineView do
       end.sort!
       puts({tracks: tracks.size, keys: items.size, refresh_p50_ms: times[49], refresh_p95_ms: times[94]}.to_json)
       harness.view.playhead.time.should eq(99 / 15)
-      harness.driver.close
+      start = harness.item("0:1")
+      harness.driver.router.move(*start)
+      harness.driver.router.down
+      drag = Array.new(100) do |i|
+        now = Time.instant
+        harness.driver.router.move(start[0] + i / 2_f32 + 4, start[1])
+        harness.driver.refresh
+        (Time.instant - now).total_milliseconds
+      end.sort!
+      harness.driver.router.up
+      harness.driver.refresh
+      puts({drag_p50_ms: drag[49], drag_p95_ms: drag[94]}.to_json)
+      doc.item("0:1").time.should be > 1.0
     end
+  ensure
+    harness.try &.close
   end
 end

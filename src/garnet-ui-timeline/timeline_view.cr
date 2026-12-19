@@ -270,12 +270,25 @@ module Garnet::UI::Timeline
     def select_box(x0 : Float64, y0 : Float64, x1 : Float64, y1 : Float64, *, add : Bool = false) : Nil
       left, right = {x0, x1}.minmax
       top, bottom = {y0, y1}.minmax
-      found = document.items.select do |item|
-        next false if document.locked?(item.track)
-        bounds = item_bounds(item.id) || next false
-        x, y, w, h = bounds
-        x <= right && x + w >= left && y <= bottom && y + h >= top
-      end.map(&.id)
+      # Bound work by the marquee, including keys whose grab area touches
+      # the edge. Mixed lanes can contain long spans starting offscreen.
+      hits = [] of Item
+      rows = shown_rows
+      first = (((top + scroll_y) / row_height).ceil.to_i - 1).clamp(0, rows.size)
+      last = (((bottom + scroll_y) / row_height).floor.to_i + 1).clamp(0, rows.size)
+      (first...last).each do |index|
+        id = rows[index].track.id
+        next if document.locked?(id)
+        if document.keys_only?(id)
+          document.each_key_between(id, axis.time(left - GRAB), axis.time(right + GRAB)) { |item| hits << item }
+        else
+          document.each_on(id) do |item|
+            x, _, w, _ = item_bounds(item.id) || next
+            hits << item if x <= right && x + w >= left
+          end
+        end
+      end
+      found = hits.sort_by! { |item| {item.time, item.id} }.map(&.id)
       add ? selection.add(found) : selection.set(found)
     end
 
