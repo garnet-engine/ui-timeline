@@ -69,7 +69,61 @@ module Garnet::UI::Timeline
       @tracks.dup
     end
 
+    # Replace complete, fixed-size key lanes from an external document.
+    # Keep item slots stable and update just the changed indexes. Global
+    # ordering is only needed for an export or a general document edit.
+    @unordered = false
+
+    def replace_key_lanes(keys : Array(Item)) : Nil
+      return if keys.empty?
+      grouped = keys.group_by(&.track)
+      ids = Set(String).new
+      lanes = @lanes ||= @items.group_by(&.track)
+      index = @index ||= @items.each_with_index.to_h { |item, position| {item.id, position} }
+      grouped.each do |id, values|
+        original = lanes[id]?
+        unless id && original && original.size == values.size && keys_only?(id)
+          raise Error.new("invalid_value", "Expected complete key lane", id || "ruler")
+        end
+        check_key_lane(id, values, ids)
+      end
+      grouped.each do |id, values|
+        slots = lanes[id].map { |old| index.delete(old.id) || raise "Inconsistent item index" }
+        values.each_with_index do |item, i|
+          @items[slots[i]] = item
+          index[item.id] = slots[i]
+        end
+        lanes[id] = values
+      end
+      @unordered = true
+      @undo.clear
+      @redo.clear
+      @revision += 1
+    end
+
+    private def check_key_lane(id, values, ids)
+      values.sort_by!(&.time)
+      values.each_with_index do |item, i|
+        item.check
+        prior = item?(item.id)
+        if track?(item.id) || (prior && prior.track != id) || !ids.add?(item.id)
+          raise Error.new("duplicate_id", "Conflicting key #{item.id}", id)
+        end
+        unless item.kind.key? && item.length == 0 && (i == 0 || values[i - 1].time < item.time)
+          raise Error.new("invalid_value", "Expected distinct point keys", id)
+        end
+      end
+    end
+
+    private def order_items : Nil
+      return unless @unordered
+      @items.sort_by! { |item| {item.time, item.id} }
+      @index = nil
+      @unordered = false
+    end
+
     def items : Array(Item)
+      order_items
       @items.dup
     end
 
@@ -106,10 +160,22 @@ module Garnet::UI::Timeline
     # Starts are already ordered. Earlier clips and region tails can reach
     # into the window, so visit them first to preserve snap tie-breaking.
     def each_snap_candidate(from : Float64, to : Float64, & : Item ->)
-      spans = @spans ||= @items.select { |item| item.length > 0 }
+      spans = @spans ||= @items.select { |item| item.length > 0 }.sort_by! { |item| {item.time, item.id} }
       spans.each do |span|
         break if span.time >= from
         yield span if span.end_time.in?(from..to)
+      end
+      if @unordered
+        matches = [] of Item
+        (@lanes ||= @items.group_by(&.track)).each_value do |items|
+          i = items.bsearch_index { |item| item.time >= from } || next
+          while (item = items[i]?) && item.time <= to
+            matches << item
+            i += 1
+          end
+        end
+        matches.sort_by! { |item| {item.time, item.id} }.each { |item| yield item }
+        return
       end
       index = @items.bsearch_index { |item| item.time >= from } || return
       while (item = @items[index]?) && item.time <= to
@@ -197,6 +263,7 @@ module Garnet::UI::Timeline
 
     # The document's JSON tree.
     def tree : JSON::Any
+      order_items
       JSON::Any.new({
         "version" => JSON::Any.new(VERSION.to_i64),
         "ruler"   => ruler.to_json_any,
@@ -258,6 +325,7 @@ module Garnet::UI::Timeline
     # undoing. Clears this document's undo and redo and advances
     # `#revision`. Raises `Error`, changing nothing, if the result is invalid.
     def replace(ruler : Ruler, tracks : Enumerable(Track), items : Enumerable(Item)) : Nil
+      order_items
       saved = {@ruler, @tracks, @items}
       @ruler, @tracks, @items = ruler, tracks.to_a, items.to_a
       begin
@@ -324,6 +392,7 @@ module Garnet::UI::Timeline
     end
 
     private def perform(ops : Array(Operation)) : Array(Operation)
+      order_items
       saved = {@ruler, @tracks.dup, @items.dup}
       inverse = [] of Operation
       begin

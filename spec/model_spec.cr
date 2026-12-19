@@ -275,3 +275,30 @@ describe TL::TimeAxis do
     values.y(0.0).should be_close(116.0, 1e-9)
   end
 end
+
+describe TL::Document do
+  it "updates a projected key lane atomically while preserving order, lookup, snapping and subsequent edits" do
+    doc = sample_document
+    was = doc.tree
+    a, b = doc.items_on("x")
+    expect_raises(TL::Error) { doc.replace_key_lanes([a, b.copy_with(id: "m1")]) }
+    expect_raises(TL::Error) { doc.replace_key_lanes([a, b.copy_with(time: a.time)]) }
+    doc.tree.should eq(was)
+    doc.replace_key_lanes([a.copy_with(time: 3.5, id: "moved"), b])
+    doc.item?("k1").should be_nil
+    doc.item("moved").time.should eq(3.5)
+    doc.items_on("x").map(&.time).should eq([1.0, 3.5])
+    expected = TL::Document.new(doc.ruler, doc.tracks, [b, a.copy_with(time: 3.5, id: "moved"), doc.item("c1"), doc.item("c2"), doc.item("m1")])
+    candidates = [doc, expected].map do |model|
+      seen = [] of String
+      model.each_snap_candidate(1.0, 4.0) { |item| seen << item.id }
+      seen
+    end
+    candidates.first.should eq(candidates.last)
+    doc.replace_key_lanes([a, b])
+    doc.tree.should eq(was)
+    doc.apply(TL::Edits.move(doc, ["k1"], 0.25))
+    doc.undo.should be_true
+    doc.tree.should eq(was)
+  end
+end
