@@ -190,3 +190,5 @@ lanes also test earlier spans. For a release benchmark use
 It reports 100 playhead refreshes and 100 routed key drag updates with
 500 tracks and 50,000 keys, then verifies that the drag actually committed.
 These timings exclude the native renderer and display.
+
+For host-owned animation documents, `Document#replace_key_lanes` refreshes complete fixed-size key lanes, preserving snap order and clearing widget history like `replace`. The host owns undo.
