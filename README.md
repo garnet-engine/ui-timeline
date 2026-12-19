@@ -125,7 +125,9 @@ at the playhead with fresh ids).
 `ClipProjection.clip(document, base)` keeps keyframes whole: moving or
 removing one component's key moves or removes the keyframe, a key added on
 one component samples the others, and keys left untouched keep their
-easing. `ClipProjection.load` refreshes a mirror after the clip changes,
+easing. Unchanged numeric tracks retain their identity. Trimming or reordering
+sprite cells preserves the sheet’s direction and attachment mappings.
+`ClipProjection.load` refreshes a mirror after the clip changes,
 `follow` carries a selection across that reload, and `key_ref` names the
 keyframe a key shows.
 
