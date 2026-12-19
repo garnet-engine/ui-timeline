@@ -9,6 +9,23 @@ module Garnet::UI::Timeline
   # -Shift-Z; it then updates the mirrored `Document` (see
   # `Document#replace`) when its own data changes.
   module HostEdits
+    # Optional host popup. Hit-test with the same geometry used by a
+    # normal press, without starting a drag or losing a multi-selection.
+    property on_context_menu : Proc(Entity, Float32, Float32, Nil)?
+
+    private def context_actions(event, & : Float64, Float64 -> String?) : Nil
+      handler = @on_context_menu || return
+      if point = event.local_position
+        if id = yield(point[0].to_f64, point[1].to_f64)
+          selection.set([id]) unless selection.includes?(id)
+        else
+          selection.clear
+        end
+      end
+      event.prevent_default
+      event.defer { handler.call(event.target, event.x, event.y) }
+    end
+
     # Receives each gesture's operations instead of `Document#apply`.
     property on_edit : Proc(Array(Operation), Nil)?
     # Replaces `Document#undo` for the widget's undo shortcut.

@@ -64,6 +64,22 @@ private class CurveHarness
 end
 
 describe TL::CurveEditor do
+  it "targets the pressed key for context actions and keeps selected groups intact" do
+    harness = CurveHarness.new
+    widget = harness.editor
+    router = harness.driver.router
+    router.move(*harness.key("b"))
+    router.context_menu.should be_false
+    selections = [] of Array(String)
+    widget.on_context_menu = ->(_node : Garnet::Entity, _x : Float32, _y : Float32) { selections << widget.selection.ids.to_a; nil }
+    router.context_menu.should be_true
+    widget.selection.set(["a", "b"])
+    router.context_menu.should be_true
+    selections.should eq([["b"], ["a", "b"]])
+  ensure
+    harness.try &.close
+  end
+
   it "shows only curve tracks and frames all keys inside the plot" do
     harness = CurveHarness.new
     harness.editor.tracks.should eq(["size", "alpha"])

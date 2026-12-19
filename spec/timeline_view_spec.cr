@@ -72,6 +72,22 @@ private class Harness
 end
 
 describe TL::TimelineView do
+  it "targets the pressed key for context actions and keeps selected groups intact" do
+    harness = Harness.new
+    widget = harness.view
+    router = harness.driver.router
+    router.move(*harness.item("k2"))
+    router.context_menu.should be_false
+    selections = [] of Array(String)
+    widget.on_context_menu = ->(_node : Garnet::Entity, _x : Float32, _y : Float32) { selections << widget.selection.ids.to_a; nil }
+    router.context_menu.should be_true
+    widget.selection.set(["k1", "k2"])
+    router.context_menu.should be_true
+    selections.should eq([["k2"], ["k1", "k2"]])
+  ensure
+    harness.try &.close
+  end
+
   it "shows track headers whose buttons toggle mute, solo, lock and collapse as undoable edits" do
     harness = Harness.new
     harness.driver.frame.find(test_id: "timeline-track-anim").size.should eq(1)

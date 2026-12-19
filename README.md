@@ -192,3 +192,5 @@ It reports 100 playhead refreshes and 100 routed key drag updates with
 These timings exclude the native renderer and display.
 
 For host-owned animation documents, `Document#replace_key_lanes` refreshes complete fixed-size key lanes, preserving snap order and clearing widget history like `replace`. The host owns undo.
+
+Set `on_context_menu` on either timeline widget to receive the anchor entity and pointer coordinates after hit testing. Context-clicking a selected key preserves its group. An empty-space click clears the selection. Without a callback the host handles the event normally.
