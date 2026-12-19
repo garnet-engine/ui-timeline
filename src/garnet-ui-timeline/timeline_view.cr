@@ -484,6 +484,9 @@ module Garnet::UI::Timeline
 
     private def wire_lanes : Nil
       state = @lanes[Interactive].state
+      state.on(:context_menu) do |event|
+        context_actions(event) { |x, y| hit(x, y)[1].try(&.id) }
+      end
       state.on(:pointer_down) do |event|
         @modifiers = event.modifiers
         point = event.local_position || next
