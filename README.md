@@ -181,3 +181,10 @@ updates on a 500-track, 50,000-key timeline. The report covers UI layout and
 drawing command recording, excluding GPU submission. Compare builds under
 similar machine load. Drag previews visit visible lanes and changed items,
 and snapping considers nearby starts plus the tails of earlier spans.
+
+Marquee selection queries the intersecting rows and time ranges. Mixed
+lanes also test earlier spans. For a release benchmark use
+`GARNET_ANIMATION_BENCH=1 crystal spec --release spec/timeline_view_spec.cr`.
+It reports 100 playhead refreshes and 100 routed key drag updates with
+500 tracks and 50,000 keys, then verifies that the drag actually committed.
+These timings exclude the native renderer and display.
